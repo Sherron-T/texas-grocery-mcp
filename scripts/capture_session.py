@@ -80,6 +80,7 @@ import asyncio
 import json
 import sys
 import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -252,20 +253,22 @@ def _report_hashes(
         print(f"    {op}{prior}{hint_text}")
 
 
-async def _capture(args: argparse.Namespace) -> None:
+@dataclass
+class CaptureResult:
+    """Everything read from Chrome. Nothing is written until capture returns."""
+
+    state: dict[str, Any]
+    user_agent: str | None
+    hashes: dict[str, str] = field(default_factory=dict)
+
+
+async def _capture(args: argparse.Namespace) -> CaptureResult:
+    """Attach to Chrome, record hashes until Enter, then read the session.
+
+    Only reads — the caller writes files after this returns, so a Ctrl-C at
+    any point in here leaves every output file untouched.
+    """
     from playwright.async_api import async_playwright
-
-    out_path = Path(args.out).expanduser()
-    hashes_path = (
-        Path(args.hashes_out).expanduser() if args.hashes_out else default_hashes_path(out_path)
-    )
-
-    # Fail before the interactive part if the overrides file can't be merged into.
-    try:
-        existing = load_hash_overrides(hashes_path)
-    except ValueError as e:
-        sys.exit(f"{hashes_path} is not a valid hash overrides file ({e}). "
-                 "Fix or move it, or pass a different --hashes-out.")
 
     captured: dict[str, str] = {}
 
@@ -326,20 +329,25 @@ async def _capture(args: argparse.Namespace) -> None:
                 {"origin": o, "localStorage": ls} for o, ls in origins.items()
             ]
 
-        with open(out_path, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, indent=2)
-
-        # Write the captured browser's User-Agent next to auth.json. The MCP's
-        # refresh browser + httpx API client read this so their UA matches the
-        # captured session — HEB's Incapsula binds the reese84 token to the UA
-        # and refuses to renew it for a mismatched browser (token freezes).
-        if user_agent:
-            ua_path = out_path.resolve().parent / "browser_ua.txt"
-            ua_path.write_text(user_agent, encoding="utf-8")
-            print(f"wrote {ua_path}\n  UA: {user_agent}")
-
         # Disconnects from Chrome; it does not close the browser you started.
         await browser.close()
+
+    return CaptureResult(state=state, user_agent=user_agent, hashes=dict(captured))
+
+
+def _write_session(args: argparse.Namespace, out_path: Path, result: CaptureResult) -> None:
+    state = result.state
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2)
+
+    # Write the captured browser's User-Agent next to auth.json. The MCP's
+    # refresh browser + httpx API client read this so their UA matches the
+    # captured session — HEB's Incapsula binds the reese84 token to the UA
+    # and refuses to renew it for a mismatched browser (token freezes).
+    if result.user_agent:
+        ua_path = out_path.resolve().parent / "browser_ua.txt"
+        ua_path.write_text(result.user_agent, encoding="utf-8")
+        print(f"wrote {ua_path}\n  UA: {result.user_agent}")
 
     cookies = state.get("cookies", [])
     flt = args.origin_filter or ""
@@ -357,11 +365,11 @@ async def _capture(args: argparse.Namespace) -> None:
               "rejected by HEB's anti-bot. Make sure a heb.com page is open.",
               file=sys.stderr)
 
-    merged, changed = merge_hash_overrides(existing, captured)
-    wrote = bool(changed)
-    if wrote:
-        write_hash_overrides(hashes_path, merged)
-    _report_hashes(hashes_path, existing, captured, changed, wrote)
+
+CANCELLED_MESSAGE = (
+    "\nCancelled; nothing written. "
+    "Run it again and press Enter (not Ctrl-C) to finish and save."
+)
 
 
 def main() -> None:
@@ -399,7 +407,31 @@ def main() -> None:
             "(no 'playwright install' needed — this attaches to your running Chrome)"
         )
 
-    asyncio.run(_capture(args))
+    out_path = Path(args.out).expanduser()
+    hashes_path = (
+        Path(args.hashes_out).expanduser() if args.hashes_out else default_hashes_path(out_path)
+    )
+
+    # Fail before the interactive part if the overrides file can't be merged into.
+    try:
+        existing = load_hash_overrides(hashes_path)
+    except ValueError as e:
+        sys.exit(f"{hashes_path} is not a valid hash overrides file ({e}). "
+                 "Fix or move it, or pass a different --hashes-out.")
+
+    try:
+        result = asyncio.run(_capture(args))
+    except KeyboardInterrupt:
+        print(CANCELLED_MESSAGE, file=sys.stderr)
+        sys.exit(130)  # conventional exit status for SIGINT
+
+    _write_session(args, out_path, result)
+
+    merged, changed = merge_hash_overrides(existing, result.hashes)
+    wrote = bool(changed)
+    if wrote:
+        write_hash_overrides(hashes_path, merged)
+    _report_hashes(hashes_path, existing, result.hashes, changed, wrote)
 
 
 if __name__ == "__main__":

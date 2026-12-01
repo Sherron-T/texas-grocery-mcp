@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -19,6 +20,8 @@ def _load_script() -> ModuleType:
     spec = importlib.util.spec_from_file_location("capture_session", SCRIPT)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    # @dataclass resolves annotations through sys.modules[cls.__module__].
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -152,3 +155,64 @@ class TestHashOverridesFile:
         assert store["cartEstimated"] == "fresh"
         assert store["StoreSearch"] == "fresh2"
         assert store["CouponClip"] == "cc"
+
+
+class TestMain:
+    """main() with the browser part faked out."""
+
+    @pytest.fixture
+    def paths(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+        out = tmp_path / "auth.json"
+        hashes = tmp_path / "hash_overrides.json"
+        hashes.write_text(json.dumps({"CouponClip": "keep", "cartEstimated": "stale"}))
+        monkeypatch.setattr("sys.argv", ["capture_session.py", "--out", str(out)])
+        return out, hashes
+
+    def test_ctrl_c_writes_nothing(
+        self,
+        paths: tuple[Path, Path],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        out, hashes = paths
+        before = hashes.read_text()
+
+        async def interrupted(args: object) -> object:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(cs, "_capture", interrupted)
+
+        with pytest.raises(SystemExit) as exc:
+            cs.main()
+
+        assert exc.value.code == 130
+        err = capsys.readouterr().err
+        assert "Cancelled; nothing written" in err
+        assert "Traceback" not in err
+        assert not out.exists()
+        assert not (out.parent / "browser_ua.txt").exists()
+        assert hashes.read_text() == before
+
+    def test_enter_writes_session_and_merges_hashes(
+        self, paths: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out, hashes = paths
+
+        async def finished(args: object) -> object:
+            return cs.CaptureResult(
+                state={"cookies": [{"name": "c", "domain": ".heb.com"}], "origins": []},
+                user_agent="UA/1.0",
+                hashes={"cartEstimated": "fresh", "StoreSearch": "new"},
+            )
+
+        monkeypatch.setattr(cs, "_capture", finished)
+
+        cs.main()
+
+        assert json.loads(out.read_text())["cookies"][0]["name"] == "c"
+        assert (out.parent / "browser_ua.txt").read_text() == "UA/1.0"
+        assert json.loads(hashes.read_text()) == {
+            "CouponClip": "keep",
+            "StoreSearch": "new",
+            "cartEstimated": "fresh",
+        }
