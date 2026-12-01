@@ -364,8 +364,12 @@ def session_save_instructions() -> dict[str, Any]:
             "   (attaches to the Chrome on :9222 and writes Playwright "
             "storageState; if this MCP runs in a container, copy the JSON onto "
             "its auth volume afterwards)",
+            "   It also asks you to open your cart, change your store and use "
+            "store search in that window, then press Enter; the GraphQL hashes "
+            "it sees are merged into hash_overrides.json next to auth.json.",
             "",
-            "4. Verify: call session_status — expect authenticated: true.",
+            "4. Restart the MCP (it loads hash_overrides.json at startup), then "
+            "call session_status — expect authenticated: true.",
         ],
         "capture_script": "scripts/capture_session.py",
         "auth_path": auth_path,

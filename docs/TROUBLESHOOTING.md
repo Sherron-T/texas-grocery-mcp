@@ -60,7 +60,11 @@ a human login in it).
 "%ProgramFiles%\Google\Chrome\Application\chrome.exe" ^
   --remote-debugging-port=9222 --user-data-dir=%TEMP%\heb-capture ^
   https://www.heb.com/my-account/login
-#    macOS / Linux:
+#    macOS:
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 --user-data-dir=/tmp/heb-capture \
+  https://www.heb.com/my-account/login
+#    Linux:
 google-chrome --remote-debugging-port=9222 \
   --user-data-dir=/tmp/heb-capture https://www.heb.com/my-account/login
 
@@ -69,9 +73,13 @@ google-chrome --remote-debugging-port=9222 \
 
 # 3. Capture the session (cookies + localStorage incl. the reese84 token):
 python scripts/capture_session.py --out /path/to/auth.json
-#    (if the MCP runs in a container, copy the JSON onto its auth volume)
+#    When prompted, open your cart, change your store and use store search in
+#    that Chrome window, then press Enter. The persisted-query hashes it sees
+#    are merged into hash_overrides.json next to auth.json (--hashes-out to
+#    change). If the MCP runs in a container, copy both files onto its auth
+#    volume.
 
-# 4. Verify: session_status  ->  authenticated: true
+# 4. Restart the MCP, then verify: session_status  ->  authenticated: true
 ```
 Call `session_save_instructions` to get this flow at runtime. A real browser on
 a real/residential IP passes the anti-bot; the captured session then drives the

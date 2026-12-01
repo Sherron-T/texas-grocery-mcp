@@ -12,6 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (cookies + localStorage, incl. the `reese84` anti-bot token) from a real Chrome
   started with `--remote-debugging-port`, into Playwright `storageState` JSON. This
   is the reliable recovery when HEB's anti-bot blocks automated/headless re-login.
+- `capture_session.py --hashes-out` (default `hash_overrides.json` next to `--out`):
+  while attached, records `operationName -> persistedQuery.sha256Hash` from the
+  GraphQL POSTs your real Chrome sends (batched bodies and new tabs included),
+  prompts you to open the cart / change store / use store search, then merges the
+  hashes into the `HashStore` overrides file and lists which
+  `DEFAULT_PERSISTED_QUERIES` ops are still missing. Recovers rotated hashes when
+  the headless self-heal is blocked.
+- `session_refresh` returns `status: "blocked"` / `error: "heb_hard_block"` when HEB
+  serves its "Error 15" page to the automated browser, instead of asking for a human
+  check that can't clear it.
 - **Background reese84 keep-warm loop:** the server now proactively renews the
   reese84 anti-bot token on a timer (new `reese84_keepwarm_interval_s` setting, env
   `REESE84_KEEPWARM_INTERVAL_S`, default `540`s / ~9 min; `0` disables). HEB's token

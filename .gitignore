@@ -45,6 +45,10 @@ htmlcov/
 
 # Auth state (never commit!)
 .texas-grocery-mcp/
+auth.json
+tokens.json
+browser_ua.txt
+hash_overrides.json
 
 # Scratch / local notes
 docs/.scratch/
