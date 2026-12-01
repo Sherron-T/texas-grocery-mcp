@@ -103,6 +103,9 @@ async def session_refresh(
         - {"status": "human_action_required", "action": "login" | "captcha" | "2fa" | "waf", ...}
           Human intervention required (login form, CAPTCHA, 2FA, or a WAF/security interstitial).
           The browser remains open; complete the action, then call session_refresh() again.
+        - {"status": "blocked", "error": "heb_hard_block", ...} - HEB rejected the
+          automated browser outright (Error 15). Retrying won't help; capture a
+          session from a real Chrome instead (see session_save_instructions).
         - {"status": "failed", ...} - Login/refresh failed with error details
 
     Use this tool when:
@@ -345,7 +348,11 @@ def session_save_instructions() -> dict[str, Any]:
             "--remote-debugging-port=9222 "
             "--user-data-dir=%TEMP%\\\\heb-capture "
             "https://www.heb.com/my-account/login",
-            "   # macOS / Linux",
+            "   # macOS",
+            '   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" '
+            "--remote-debugging-port=9222 "
+            "--user-data-dir=/tmp/heb-capture https://www.heb.com/my-account/login",
+            "   # Linux",
             "   google-chrome --remote-debugging-port=9222 "
             "--user-data-dir=/tmp/heb-capture https://www.heb.com/my-account/login",
             "",

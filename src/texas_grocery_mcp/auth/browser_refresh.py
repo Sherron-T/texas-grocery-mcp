@@ -154,6 +154,64 @@ def _detect_security_challenge_html(html: str) -> bool:
     )
 
 
+def _detect_hard_block_html(html: str) -> bool:
+    """Detect HEB's hard block page ("Error 15" / incident page).
+
+    When HEB's Incapsula/Imperva layer rejects a browser outright, it serves a
+    small JSON body instead of the site, e.g.::
+
+        {"incidentId": "...", "hostName": "www.heb.com", "errorCode": "15",
+         "description": "This page could not load. It looks like an ad
+         blocker, antivirus software, VPN, or firewall may be causing an
+         issue. ...", "clientIp": "...", "proxyId": "...", ...}
+
+    Unlike a CAPTCHA/WAF challenge, a human cannot clear this in the same
+    window, so callers should stop and point to the real-Chrome capture flow
+    (session_save_instructions / scripts/capture_session.py) instead of
+    asking the user to "complete the check".
+    """
+    html_lower = html.lower()
+    if "incidentid" in html_lower and "errorcode" in html_lower:
+        return True
+    return "this page could not load" in html_lower and (
+        "ad blocker" in html_lower or "my h-e-b app" in html_lower
+    )
+
+
+async def _detect_hard_block(page: Any) -> bool:
+    """Detect HEB's hard block (Error 15) in the current page."""
+    try:
+        content = await page.content()
+        return _detect_hard_block_html(content)
+    except Exception:
+        return False
+
+
+def _build_blocked_response(screenshot_path: str | None) -> dict[str, Any]:
+    """Response for a hard block that no human action in this window can clear."""
+    response: dict[str, Any] = {
+        "status": "blocked",
+        "success": False,
+        "error": "heb_hard_block",
+        "message": (
+            "HEB blocked this automated browser (Error 15). This cannot be "
+            "fixed by solving a check or logging in in this window, and "
+            "retrying session_refresh will hit the same block."
+        ),
+        "instructions": [
+            "1. Log in as a human in your REAL Chrome with a clean profile and "
+            "remote debugging (see session_save_instructions).",
+            "2. Run scripts/capture_session.py to copy that session into auth.json.",
+            "3. Call session_status to verify (expect authenticated: true).",
+            "4. After that, session_refresh can keep the captured session warm.",
+        ],
+        "next_step": "Call session_save_instructions for the exact commands.",
+    }
+    if screenshot_path:
+        response["screenshot_info"] = f"Screenshot saved to: {screenshot_path}"
+    return response
+
+
 async def _detect_security_challenge(page: Any) -> bool:
     """Detect security challenge in the current page."""
     try:
@@ -523,6 +581,13 @@ async def refresh_session_with_browser(
             if response and response.status >= 400:
                 raise BrowserRefreshError(f"HEB.com returned HTTP status {response.status}")
 
+            # A hard block (Error 15) can't be cleared by a human in this
+            # window: stop and point to the real-Chrome capture flow.
+            if await _detect_hard_block(page):
+                screenshot_path = await _take_login_screenshot(page, "blocked")
+                await _cleanup_browser(playwright, browser)
+                return _build_blocked_response(screenshot_path)
+
             # If we hit a security challenge, hand off immediately.
             if await _detect_security_challenge(page):
                 await _inject_status_banner(
@@ -604,6 +669,11 @@ async def refresh_session_with_browser(
                 wait_until="load",
                 timeout=timeout,
             )
+
+            if await _detect_hard_block(page):
+                screenshot_path = await _take_login_screenshot(page, "blocked")
+                await _cleanup_browser(playwright, browser)
+                return _build_blocked_response(screenshot_path)
 
             await _inject_status_banner(
                 page,
@@ -1347,6 +1417,12 @@ async def _resume_pending_login(auth_path: Path) -> dict[str, Any]:
 
         # Manual login flow: never click/fill, just hand off until auth cookies appear.
         if stage == "manual_login" or flow == "manual_login":
+            # Hard block (Error 15): no human action here can clear it.
+            if await _detect_hard_block(page):
+                screenshot_path = await _take_login_screenshot(page, "blocked")
+                await _cleanup_browser(playwright, browser)
+                return _build_blocked_response(screenshot_path)
+
             # If a security check is still present, keep handing off.
             if await _detect_security_challenge(page):
                 screenshot_path = await _take_login_screenshot(page, "waf")

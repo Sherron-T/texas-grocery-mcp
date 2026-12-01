@@ -1061,3 +1061,59 @@ async def test_session_refresh_allows_matching_account(mock_auth_path, monkeypat
 
     assert called.get("yes") is True
     assert result["status"] == "success"
+
+
+class TestHardBlockDetection:
+    """Tests for HEB's Error 15 hard-block page detection."""
+
+    ERROR_15_BODY = """{
+        "incidentId" : "000000000000000000-000000000000000000",
+        "hostName" : "www.heb.com",
+        "errorCode" : "15",
+        "description" : "This page could not load. It looks like an ad blocker,
+        antivirus software, VPN, or firewall may be causing an issue. Try changing
+        your settings, switching to a different device, or use the My H-E-B app",
+        "timeUtc" : "2026-12-01 21:13:08 UTC",
+        "clientIp" : "203.0.113.10",
+        "proxyId" : "961-100",
+        "proxyIp" : "198.51.100.20"
+    }"""
+
+    def test_detects_error_15_json(self):
+        from texas_grocery_mcp.auth.browser_refresh import _detect_hard_block_html
+
+        assert _detect_hard_block_html(self.ERROR_15_BODY) is True
+
+    def test_detects_error_15_wrapped_in_html(self):
+        from texas_grocery_mcp.auth.browser_refresh import _detect_hard_block_html
+
+        html = f"<html><body><pre>{self.ERROR_15_BODY}</pre></body></html>"
+        assert _detect_hard_block_html(html) is True
+
+    def test_does_not_flag_normal_login_page(self):
+        from texas_grocery_mcp.auth.browser_refresh import _detect_hard_block_html
+
+        html = (
+            "<html><header>H-E-B</header><nav>My Account</nav>"
+            '<form><input type="email" name="email"><input type="password"></form>'
+            "<script>reese84</script></html>"
+        )
+        assert _detect_hard_block_html(html) is False
+
+    def test_error_15_is_missed_by_challenge_detector(self):
+        """Documents why a separate detector is needed."""
+        from texas_grocery_mcp.auth.browser_refresh import (
+            _detect_security_challenge_html,
+        )
+
+        assert _detect_security_challenge_html(self.ERROR_15_BODY) is False
+
+    def test_blocked_response_shape(self):
+        from texas_grocery_mcp.auth.browser_refresh import _build_blocked_response
+
+        resp = _build_blocked_response("/tmp/x.png")
+        assert resp["status"] == "blocked"
+        assert resp["success"] is False
+        assert resp["error"] == "heb_hard_block"
+        assert "session_save_instructions" in resp["next_step"]
+        assert "/tmp/x.png" in resp["screenshot_info"]

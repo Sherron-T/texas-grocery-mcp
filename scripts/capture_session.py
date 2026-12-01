@@ -25,7 +25,12 @@ Flow
        --remote-debugging-port=9222 --user-data-dir=%TEMP%\\heb-capture ^
        https://www.heb.com/my-account/login
 
-     # macOS / Linux
+     # macOS
+     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+       --remote-debugging-port=9222 --user-data-dir=/tmp/heb-capture \
+       https://www.heb.com/my-account/login
+
+     # Linux
      google-chrome --remote-debugging-port=9222 \
        --user-data-dir=/tmp/heb-capture https://www.heb.com/my-account/login
 
