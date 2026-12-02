@@ -53,6 +53,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   automated browser).
 
 ### Fixed
+- **Mobile (bearer) calls failing with `PersistedQueryNotFound`.** HEB's persisted
+  queries behave like an Apollo APQ cache, not a fixed registry: whether a hash
+  resolves varies request to request (live: orderHistory 4 of 5, cartV2 0 of 5, the
+  hard-coded mobile hashes from heb-sdk-unofficial included). The website's hash for
+  the same query works on the mobile endpoint and stays cached by web traffic. Bearer
+  calls now try the app hash, then the web hash for that operation from
+  `PERSISTED_QUERIES` (captured hashes included), for up to 3 rounds, and finally
+  raise an error saying to capture the action with `capture_session.py`. Pickup slots
+  and order history work again; `cart_get` no longer depends on luck.
+- Default web hashes updated from a live capture: `cartEstimated`,
+  `SelectPickupFulfillment`, and new `listPickupTimeslotsV2` (the slots fallback).
+- Unit tests no longer read the developer's real `~/.texas-grocery-mcp`
+  (`auth.json`, `tokens.json`, `hash_overrides.json`): with real OAuth tokens present,
+  12 tests took the bearer path and hit unmocked live requests. `conftest.py` points
+  the run at a temp auth dir before the package is imported (not with
+  `--run-integration`).
 - **`auth.json` corruption when two server processes save at once.** Each MCP client
   (e.g. the Claude desktop app's chat and code sessions) runs its own server and
   keep-warm loop. Session saves used Playwright's `storage_state(path=...)`, which

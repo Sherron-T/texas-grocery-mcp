@@ -885,3 +885,114 @@ async def test_get_order_details_not_found(client, monkeypatch):
     result = await client.get_order_details("HEBZZZ")
     assert result["error"] is True
     assert result["code"] == "NOT_FOUND"
+
+
+class TestBearerHashFallback:
+    """HEB's persisted-query hashes act like a per-server APQ cache.
+
+    A hash may be 'not found' on one request and fine on the next, and the
+    website's hash for the same query (kept warm by web traffic) works on the
+    mobile endpoint too. _execute_bearer_query tries both, in rounds.
+    """
+
+    MOBILE = "https://api-edge.heb-ecom-api.hebdigital-prd.com/graphql"
+    PQNF = {"errors": [{"message": "PersistedQueryNotFound"}]}
+
+    @pytest.fixture(autouse=True)
+    def bearer(self, monkeypatch):
+        import texas_grocery_mcp.clients.graphql as gql
+        from texas_grocery_mcp.auth import oauth
+
+        monkeypatch.setattr(oauth, "ensure_access_token", lambda auth_dir: "tok")
+        monkeypatch.setattr(gql, "_BEARER_PQ_RETRY_DELAY_S", 0)
+
+    def _route(self, *responses):
+        import json
+
+        sent: list[dict] = []
+        queue = list(responses)
+
+        def answer(request):
+            sent.append(json.loads(request.content))
+            assert request.headers["authorization"] == "Bearer tok"
+            return Response(200, json=queue.pop(0))
+
+        respx.post(self.MOBILE).mock(side_effect=answer)
+        return sent
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_stale_app_hash_falls_back_to_website_hash(self, client):
+        from texas_grocery_mcp.clients.graphql import MOBILE_OPS
+
+        slots = {"data": {"listPickupTimeslotsV2": {"slotsByDay": []}}}
+        sent = self._route(self.PQNF, slots)
+
+        data = await client._execute_bearer_query("listPickupTimeslotsV2", {"storeNumber": 808})
+
+        assert data == slots["data"]
+        assert [b["extensions"]["persistedQuery"]["sha256Hash"] for b in sent] == [
+            MOBILE_OPS["listPickupTimeslotsV2"][1],
+            PERSISTED_QUERIES["listPickupTimeslotsV2"],
+        ]
+        assert all(b["variables"] == {"storeNumber": 808} for b in sent)
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_cart_falls_back_to_website_query_name(self, client):
+        cart = {"data": {"cartV2": {"id": "C1", "itemCount": 1}}}
+        sent = self._route(self.PQNF, cart)
+
+        data = await client._execute_bearer_query("cartEstimated", {"includeTax": False})
+
+        assert data["cartV2"]["id"] == "C1"
+        assert [b["operationName"] for b in sent] == ["cartV2", "cartEstimated"]
+        assert sent[1]["extensions"]["persistedQuery"]["sha256Hash"] == PERSISTED_QUERIES[
+            "cartEstimated"
+        ]
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_retries_a_round_when_every_hash_misses(self, client):
+        orders = {"data": {"orderHistory": {"orders": []}}}
+        # orderHistory has no website hash: one candidate, so round 2 is the retry.
+        sent = self._route(self.PQNF, orders)
+
+        data = await client._execute_bearer_query("orderHistory", {})
+
+        assert data == orders["data"]
+        assert len(sent) == 2
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_gives_up_with_actionable_error(self, client):
+        import texas_grocery_mcp.clients.graphql as gql
+
+        sent = self._route(*([self.PQNF] * 10))
+
+        # gql.GraphQLError, not the top-level import: another test reloads the module.
+        with pytest.raises(gql.GraphQLError, match="capture_session.py"):
+            await client._execute_bearer_query("orderHistory", {})
+
+        assert len(sent) == gql._BEARER_PQ_ROUNDS  # 1 candidate x rounds
+        assert client.circuit_breaker._failure_count == 1  # one failure, not one per miss
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_other_errors_are_not_retried(self, client):
+        import texas_grocery_mcp.clients.graphql as gql
+
+        sent = self._route({"errors": [{"message": "Variable $storeNumber is required"}]})
+
+        with pytest.raises(gql.GraphQLError, match="storeNumber"):
+            await client._execute_bearer_query("listPickupTimeslotsV2", {})
+
+        assert len(sent) == 1
+
+    def test_candidates_skip_duplicates(self, monkeypatch):
+        import texas_grocery_mcp.clients.graphql as gql
+
+        monkeypatch.setattr(gql.PERSISTED_QUERIES, "get", lambda op, default=None: "same")
+        assert HEBGraphQLClient._bearer_hash_candidates("webOp", "appOp", "same") == [
+            ("appOp", "same")
+        ]

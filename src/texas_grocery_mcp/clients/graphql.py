@@ -9,6 +9,7 @@ import json
 import math
 import re
 from collections.abc import ItemsView, Iterator, KeysView
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 
@@ -66,7 +67,9 @@ class PersistedQueryNotFoundError(Exception):
 DEFAULT_PERSISTED_QUERIES = {
     "ShopNavigation": "0e669423cef683226cb8eb295664619c8e0f95945734e0a458095f51ee89efb3",
     "alertEntryPoint": "3e3ccd248652e8fce4674d0c5f3f30f2ddc63da277bfa0ff36ea9420e5dffd5e",
-    "cartEstimated": "7b033abaf2caa80bc49541e51d2b89e3cc6a316e37c4bd576d9b5c498a51e9c5",
+    # Captured from www.heb.com 2026-12-01 (the old 7b033aba... had rotated).
+    # Also the fallback for the mobile cartV2 query, which returns the same cartV2.
+    "cartEstimated": "6fe27067d208dd9c09e8e415742309b3f8fc40718e8268d21b4a6c8a593ff11b",
     "typeaheadContent": "1ed956c0f10efcfc375321f33c40964bc236fff1397a4e86b7b53cb3b18ad329",
     "cartItemV2": "ade8ec1365c185244d42f9cc4c13997fec4b633ac3c38ff39558df92b210c6d0",
     # Store search by address/ZIP/city. Replaced the retired "StoreSearch" op
@@ -76,8 +79,12 @@ DEFAULT_PERSISTED_QUERIES = {
     # Used to fill in what StorePickerSearch no longer returns.
     "SearchStoresByNearbyStore": "2c19f91781797fbf882eca5ac495c320d6a7122e70d10e42ab13154e91ce464c",
     "CouponClip": "88b18ac22cee98372428d9a91d759ffb5e919026ee61c747f9f88d11336b846b",
-    # Store change mutation - changes the active pickup store
-    "SelectPickupFulfillment": "8fa3c683ee37ad1bab9ce22b99bd34315b2a89cfc56208d63ba9efc0c49a6323",
+    # Store change mutation - changes the active pickup store.
+    # Captured 2026-12-01 (the old 8fa3c683... had rotated).
+    "SelectPickupFulfillment": "78da07f76d90a384b22d42c2057637e8731133eefb2249a267a0b87569f42353",
+    # Website's curbside slot list (captured 2026-12-01). Not called on the web
+    # path; it's the fallback for the mobile op of the same name.
+    "listPickupTimeslotsV2": "4d285870dc4d587d7427edac5e429cea3b789187b0d36e31e508af6bc770cdda",
 }
 
 
@@ -124,6 +131,11 @@ MOBILE_OPS: dict[str, tuple[str, str]] = {
 }
 # Shopping context used for mobile/bearer pricing + availability.
 MOBILE_SHOPPING_CONTEXT = "CURBSIDE_PICKUP"
+# Bearer calls: rounds over the candidate hashes when HEB answers
+# PersistedQueryNotFound (its hash cache varies per request), and the base
+# delay before each retry round (grows linearly).
+_BEARER_PQ_ROUNDS = 3
+_BEARER_PQ_RETRY_DELAY_S = 0.3
 
 
 class HashStore:
@@ -2216,6 +2228,16 @@ class HEBGraphQLClient:
         Maps the web operation name to its mobile equivalent + hash, attaches a fresh
         Bearer token (refreshed as needed), and returns the raw GraphQL ``data`` dict
         — same contract as the cookie/web path, so tools are unchanged.
+
+        HEB's persisted queries behave like an Apollo APQ cache, not a fixed
+        registry: a hash only resolves while the server handling the request has
+        it cached, which varies request to request (measured 2026-12-01: the
+        orderHistory hash resolved 4 times in 5; cartV2's not at all, while the
+        website's cartEstimated hash, kept warm by web traffic, always did). The
+        real app recovers by sending the full query text, which we don't have.
+        Instead, on PersistedQueryNotFound this tries the website's hash for the
+        same operation (the web and mobile endpoints share one cache, and
+        ``PERSISTED_QUERIES`` holds captured web hashes), then retries the round.
         """
         from texas_grocery_mcp.auth.oauth import ensure_access_token
 
@@ -2227,34 +2249,68 @@ class HEBGraphQLClient:
         if not token:
             return {"error": True, "code": "NOT_AUTHENTICATED", "message": "Login required"}
 
-        payload = {
-            "operationName": mobile_op,
-            "variables": variables,
-            "extensions": {"persistedQuery": {"version": 1, "sha256Hash": mobile_hash}},
-        }
+        candidates = self._bearer_hash_candidates(web_operation, mobile_op, mobile_hash)
         client = await self._get_bearer_client()
         self.circuit_breaker.check()
+        headers = {
+            "authorization": f"Bearer {token}",
+            "content-type": "application/json",
+            "user-agent": MOBILE_USER_AGENT,
+        }
         try:
-            resp = await client.post(
-                MOBILE_GRAPHQL_ENDPOINT,
-                json=payload,
-                headers={
-                    "authorization": f"Bearer {token}",
-                    "content-type": "application/json",
-                    "user-agent": MOBILE_USER_AGENT,
-                },
+            for round_no in range(_BEARER_PQ_ROUNDS):
+                if round_no:
+                    await asyncio.sleep(_BEARER_PQ_RETRY_DELAY_S * round_no)
+                for op_name, sha in candidates:
+                    payload = {
+                        "operationName": op_name,
+                        "variables": variables,
+                        "extensions": {"persistedQuery": {"version": 1, "sha256Hash": sha}},
+                    }
+                    resp = await client.post(MOBILE_GRAPHQL_ENDPOINT, json=payload, headers=headers)
+                    data: Any = None
+                    with suppress(ValueError):
+                        data = resp.json()
+                    errors = data.get("errors") if isinstance(data, dict) else None
+                    if errors and "PersistedQueryNotFound" in str(errors):
+                        logger.debug("bearer hash not cached", operation=op_name, hash=sha[:8])
+                        continue
+                    resp.raise_for_status()
+                    if errors:
+                        raise GraphQLError(errors)
+                    self.circuit_breaker.record_success()
+                    payload_data = data.get("data") if isinstance(data, dict) else None
+                    if isinstance(payload_data, dict):
+                        return cast(dict[str, Any], payload_data)
+                    return {}
+            raise GraphQLError(
+                [
+                    {
+                        "message": (
+                            f"PersistedQueryNotFound: no known hash for {mobile_op} is cached "
+                            f"by HEB right now (tried {len(candidates)} hash(es) x "
+                            f"{_BEARER_PQ_ROUNDS}). Capture a fresh one by doing this action "
+                            "on heb.com during scripts/capture_session.py."
+                        )
+                    }
+                ]
             )
-            resp.raise_for_status()
-            data: Any = resp.json()
-            if isinstance(data, dict) and data.get("errors"):
-                raise GraphQLError(data["errors"])
-            self.circuit_breaker.record_success()
-            payload_data = data.get("data") if isinstance(data, dict) else None
-            return cast(dict[str, Any], payload_data) if isinstance(payload_data, dict) else {}
         except (httpx.HTTPError, GraphQLError) as e:
             self.circuit_breaker.record_failure()
             logger.error("bearer query failed", operation=mobile_op, error=str(e))
             raise
+
+    @staticmethod
+    def _bearer_hash_candidates(
+        web_operation: str, mobile_op: str, mobile_hash: str
+    ) -> list[tuple[str, str]]:
+        """(operationName, hash) pairs to try, app hash first, no duplicates."""
+        candidates = [(mobile_op, mobile_hash)]
+        for op_name in dict.fromkeys((web_operation, mobile_op)):
+            sha = PERSISTED_QUERIES.get(op_name)
+            if sha and all(sha != known for _, known in candidates):
+                candidates.append((op_name, sha))
+        return candidates
 
     def _map_mobile_product(self, item: dict[str, Any]) -> Product:
         """Map a mobile (bearer) product to our Product model (mirrors the SDK's
