@@ -56,15 +56,15 @@ logger = structlog.get_logger()
 #
 # Mutations that only fire on user clicks (cartItemV2,
 # SelectPickupFulfillment, CouponClip) intentionally have no entry here
-# — passive page-load can't trigger them. For those, the broadcast
-# fallback runs but won't recover the hash; manual override is the
-# escape hatch.
+# — passive page-load can't trigger them. Same for StorePickerSearch,
+# which only fires when someone types into the store picker. For those,
+# the broadcast fallback runs but won't recover the hash; the manual
+# override (scripts/capture_session.py) is the escape hatch.
 OPERATION_PAGES: dict[str, tuple[str, ...]] = {
     "ShopNavigation": ("https://www.heb.com/",),
     "alertEntryPoint": ("https://www.heb.com/",),
     "cartEstimated": ("https://www.heb.com/cart",),
     "typeaheadContent": ("https://www.heb.com/search?q=milk",),
-    "StoreSearch": ("https://www.heb.com/store-locations",),
     # Non-default ops we've observed firing on these pages:
     "entryPoint": ("https://www.heb.com/",),
     "getFrequentlyPurchasedProducts": ("https://www.heb.com/cart",),

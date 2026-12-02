@@ -19,9 +19,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hashes into the `HashStore` overrides file and lists which
   `DEFAULT_PERSISTED_QUERIES` ops are still missing. Recovers rotated hashes when
   the headless self-heal is blocked.
+- `capture_session.py --dump-ops OP[,OP...]` (`--dump-out`, default `op_dump.json`
+  next to `--out`, mode 0600): also saves the request variables and response of the
+  named GraphQL operations, matched up in batched requests, for adapting the client
+  when HEB renames or reshapes an operation.
 - `session_refresh` returns `status: "blocked"` / `error: "heb_hard_block"` when HEB
   serves its "Error 15" page to the automated browser, instead of asking for a human
   check that can't clear it.
+
+### Fixed
+- `store_search`: HEB retired the `StoreSearch` persisted query (every call failed
+  with "hash is no longer valid"). Store search now uses the store picker's
+  `StorePickerSearch` operation (`address: String!`, `radius: Int!`), which returns
+  the same `searchStoresByAddress` shape. It no longer includes `storeFulfillments`
+  or phone, so results fall back to `supports_curbside: true` /
+  `supports_delivery: false`.
 - **Background reese84 keep-warm loop:** the server now proactively renews the
   reese84 anti-bot token on a timer (new `reese84_keepwarm_interval_s` setting, env
   `REESE84_KEEPWARM_INTERVAL_S`, default `540`s / ~9 min; `0` disables). HEB's token

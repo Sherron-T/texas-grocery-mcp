@@ -86,6 +86,70 @@ async def test_search_stores_returns_result_with_geocoding(client):
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_execute_store_search_uses_store_picker_search(client):
+    """StoreSearch was retired; the store picker's op takes only address + Int radius."""
+    import json
+
+    # Trimmed from a real StorePickerSearch response (2026-12-01).
+    real_response = {
+        "data": {
+            "searchStoresByAddress": {
+                "stores": [
+                    {
+                        "distanceMiles": 2.7615362816141475,
+                        "store": {
+                            "storeNumber": 808,
+                            "name": "H-E-B Melissa",
+                            "address": {
+                                "streetAddress": "1230 CENTRAL EXPRESSWAY",
+                                "locality": "MELISSA",
+                                "region": "TX",
+                                "postalCode": "75454",
+                                "__typename": "PostalAddress",
+                            },
+                            "__typename": "Store",
+                            "latitude": 33.26765,
+                            "longitude": -96.59278,
+                        },
+                        "__typename": "StoreResult",
+                    }
+                ],
+                "__typename": "StoreSearchResponse",
+            }
+        }
+    }
+    route = respx.post("https://www.heb.com/graphql").mock(
+        return_value=Response(200, json=real_response)
+    )
+
+    stores = await client._execute_store_search("75454", 25.0)  # float in, Int out
+
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["operationName"] == "StorePickerSearch"
+    assert sent["variables"] == {"address": "75454", "radius": 25}
+    assert isinstance(sent["variables"]["radius"], int)
+    assert sent["extensions"]["persistedQuery"]["sha256Hash"] == PERSISTED_QUERIES[
+        "StorePickerSearch"
+    ]
+
+    assert len(stores) == 1
+    store = stores[0]
+    assert store.store_id == "808"
+    assert store.name == "H-E-B Melissa"
+    assert store.address == "1230 CENTRAL EXPRESSWAY, MELISSA, TX 75454"
+    assert store.latitude == 33.26765
+    assert store.distance_miles == pytest.approx(2.76, abs=0.01)
+
+
+def test_retired_store_search_op_is_gone():
+    from texas_grocery_mcp.clients.graphql import DEFAULT_PERSISTED_QUERIES
+
+    assert "StoreSearch" not in DEFAULT_PERSISTED_QUERIES
+    assert len(DEFAULT_PERSISTED_QUERIES["StorePickerSearch"]) == 64
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_typeahead_success(client):
     """Should parse typeahead response."""
     mock_response = {

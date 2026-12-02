@@ -68,7 +68,9 @@ DEFAULT_PERSISTED_QUERIES = {
     "cartEstimated": "7b033abaf2caa80bc49541e51d2b89e3cc6a316e37c4bd576d9b5c498a51e9c5",
     "typeaheadContent": "1ed956c0f10efcfc375321f33c40964bc236fff1397a4e86b7b53cb3b18ad329",
     "cartItemV2": "ade8ec1365c185244d42f9cc4c13997fec4b633ac3c38ff39558df92b210c6d0",
-    "StoreSearch": "e01fa39e66c3a2c7881322bc48af6a5af97d49b1442d433f2d09d273de2db4b6",
+    # Store search by address/ZIP/city. Replaced the retired "StoreSearch" op
+    # (captured from the www.heb.com store picker, 2026-12-01).
+    "StorePickerSearch": "d01171c692206f9adb03f98c71c28d6dfc5613654c950d85041fb6aa9eff8d3b",
     "CouponClip": "88b18ac22cee98372428d9a91d759ffb5e919026ee61c747f9f88d11336b846b",
     # Store change mutation - changes the active pickup store
     "SelectPickupFulfillment": "8fa3c683ee37ad1bab9ce22b99bd34315b2a89cfc56208d63ba9efc0c49a6323",
@@ -797,6 +799,11 @@ class HEBGraphQLClient:
     ) -> list[Store]:
         """Execute a single store search query against HEB's API.
 
+        Uses the store picker's ``StorePickerSearch`` operation, which takes
+        only ``address: String!`` and ``radius: Int!``. Its results carry no
+        ``storeFulfillments`` or phone, so curbside/delivery support falls
+        back to ``_parse_store_result``'s defaults.
+
         Args:
             query: Search query (zip, city/state, or address)
             radius_miles: Search radius in miles
@@ -805,14 +812,8 @@ class HEBGraphQLClient:
             List of stores (may be empty)
         """
         data = await self._execute_persisted_query(
-            "StoreSearch",
-            {
-                "address": query,
-                "radius": radius_miles,
-                "fulfillmentChannels": [],
-                "includeEcommInactive": False,
-                "retailFormatCodes": ["P", "NP"],
-            },
+            "StorePickerSearch",
+            {"address": query, "radius": round(radius_miles)},
         )
 
         stores = []

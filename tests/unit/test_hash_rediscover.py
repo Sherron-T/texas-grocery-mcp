@@ -42,7 +42,7 @@ def test_mutations_intentionally_absent():
 def test_broadcast_covers_common_ops():
     """The broadcast fallback should hit the most-rotated common ops.
 
-    Niche ops (e.g., StoreSearch on /store-locations) intentionally need
+    Niche ops (e.g., one that only fires on /store-locations) intentionally need
     a targeted sweep — we don't pad the broadcast with every op's page
     because that bloats the fallback latency for no win.
     """
