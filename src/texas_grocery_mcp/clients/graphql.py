@@ -6,6 +6,7 @@ modes. Authenticated mode uses browser session cookies for faster API access.
 
 import asyncio
 import json
+import math
 import re
 from collections.abc import ItemsView, Iterator, KeysView
 from pathlib import Path
@@ -71,6 +72,9 @@ DEFAULT_PERSISTED_QUERIES = {
     # Store search by address/ZIP/city. Replaced the retired "StoreSearch" op
     # (captured from the www.heb.com store picker, 2026-12-01).
     "StorePickerSearch": "d01171c692206f9adb03f98c71c28d6dfc5613654c950d85041fb6aa9eff8d3b",
+    # Stores around a store number, with storeFulfillments + next timeslot.
+    # Used to fill in what StorePickerSearch no longer returns.
+    "SearchStoresByNearbyStore": "2c19f91781797fbf882eca5ac495c320d6a7122e70d10e42ab13154e91ce464c",
     "CouponClip": "88b18ac22cee98372428d9a91d759ffb5e919026ee61c747f9f88d11336b846b",
     # Store change mutation - changes the active pickup store
     "SelectPickupFulfillment": "8fa3c683ee37ad1bab9ce22b99bd34315b2a89cfc56208d63ba9efc0c49a6323",
@@ -747,6 +751,11 @@ class HEBGraphQLClient:
                 attempts.append(SearchAttempt(query=query, result="error"))
                 continue
 
+        # Step 3b: Fill in curbside/delivery support the address search omits.
+        # Uses HEB's distances, so it runs before they're recomputed below.
+        if stores:
+            await self._add_store_details(stores, radius_miles)
+
         # Step 4: Calculate distances from geocoded point and sort
         if stores and geocoding_result:
             for store in stores:
@@ -801,8 +810,8 @@ class HEBGraphQLClient:
 
         Uses the store picker's ``StorePickerSearch`` operation, which takes
         only ``address: String!`` and ``radius: Int!``. Its results carry no
-        ``storeFulfillments`` or phone, so curbside/delivery support falls
-        back to ``_parse_store_result``'s defaults.
+        ``storeFulfillments`` or phone; ``search_stores`` fills in fulfillment
+        support afterwards via ``_add_store_details``.
 
         Args:
             query: Search query (zip, city/state, or address)
@@ -831,6 +840,78 @@ class HEBGraphQLClient:
                 continue
 
         return stores
+
+    async def _add_store_details(self, stores: list[Store], radius_miles: int) -> None:
+        """Fill in fulfillment support and next timeslot for address-search results.
+
+        ``StorePickerSearch`` no longer returns ``storeFulfillments``. The store
+        picker's ``SearchStoresByNearbyStore`` does, but it searches around a
+        store number rather than an address. Centering it on the nearest result
+        with radius ``radius_miles + that store's distance`` reaches every
+        result (triangle inequality), so one extra call covers the list.
+
+        Best effort: it skips hash self-heal (a slow browser sweep that can't
+        recover this interaction-only op anyway), and on any failure, or for a
+        store HEB leaves out (results are capped), stores keep the parser's
+        defaults.
+        """
+        center = min(
+            stores,
+            key=lambda s: s.distance_miles if s.distance_miles is not None else math.inf,
+        )
+        try:
+            center_id = int(center.store_id)
+        except ValueError:
+            return
+        radius = min(100, math.ceil(radius_miles + (center.distance_miles or 0.0)))
+
+        try:
+            data = await self._execute_persisted_query(
+                "SearchStoresByNearbyStore",
+                {"nearbyStoreId": center_id, "radius": radius},
+                _self_heal_attempted=True,
+            )
+        except Exception as e:
+            logger.warning(
+                "Store details lookup failed; curbside/delivery flags are defaults",
+                error=str(e),
+            )
+            return
+
+        details: dict[str, tuple[Store, dict[str, Any]]] = {}
+        nearby = data.get("searchStoresByNearbyStore") or {}
+        for result in nearby.get("stores") or []:
+            if not isinstance(result, dict):
+                continue
+            try:
+                parsed = self._parse_store_result(result)
+            except Exception as e:
+                logger.debug("Failed to parse nearby store", error=str(e))
+                continue
+            if parsed:
+                details[parsed.store_id] = (parsed, result)
+
+        filled = 0
+        for store in stores:
+            match = details.get(store.store_id)
+            if match is None:
+                continue
+            parsed, result = match
+            store.supports_curbside = parsed.supports_curbside
+            store.supports_delivery = parsed.supports_delivery
+            store.services = parsed.services
+            store.next_available_timeslot = self._next_timeslot(result)
+            filled += 1
+        logger.debug("Store details filled", filled=filled, total=len(stores))
+
+    @staticmethod
+    def _next_timeslot(store_result: dict[str, Any]) -> str | None:
+        """ISO timestamp of the next open timeslot, or None if unknown or all full."""
+        slot = store_result.get("nextAvailableTimeslot")
+        if not isinstance(slot, dict) or not slot.get("fetched") or slot.get("allTimeslotsFull"):
+            return None
+        timeslot = slot.get("timeslot")
+        return timeslot if isinstance(timeslot, str) and timeslot else None
 
     def _parse_store_result(self, store_result: dict[str, Any]) -> Store | None:
         """Parse store result from searchStoresByAddress response.
@@ -880,6 +961,7 @@ class HEBGraphQLClient:
         # Extract fulfillment channels to determine curbside/delivery support
         # API returns data in storeFulfillments array with objects like {"name": "CURBSIDE_PICKUP"}
         store_fulfillments = store_data.get("storeFulfillments", None)
+        fulfillment_names: list[str] = []
         if store_fulfillments is not None:
             # Build list of fulfillment channel names
             fulfillment_names = [
@@ -908,12 +990,13 @@ class HEBGraphQLClient:
             store_id=str(store_id),
             name=name,
             address=address,
-            phone=store_data.get("phone", ""),
+            phone=store_data.get("phone") or None,
             latitude=float(latitude) if latitude else None,
             longitude=float(longitude) if longitude else None,
             distance_miles=float(distance) if distance else None,
             supports_curbside=supports_curbside,
             supports_delivery=supports_delivery,
+            services=sorted(n for n in fulfillment_names if n),
         )
 
     def _parse_store_data(self, store_data: dict[str, Any]) -> Store | None:

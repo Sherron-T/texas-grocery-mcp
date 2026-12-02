@@ -27,13 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serves its "Error 15" page to the automated browser, instead of asking for a human
   check that can't clear it.
 
-### Fixed
-- `store_search`: HEB retired the `StoreSearch` persisted query (every call failed
-  with "hash is no longer valid"). Store search now uses the store picker's
-  `StorePickerSearch` operation (`address: String!`, `radius: Int!`), which returns
-  the same `searchStoresByAddress` shape. It no longer includes `storeFulfillments`
-  or phone, so results fall back to `supports_curbside: true` /
-  `supports_delivery: false`.
 - **Background reese84 keep-warm loop:** the server now proactively renews the
   reese84 anti-bot token on a timer (new `reese84_keepwarm_interval_s` setting, env
   `REESE84_KEEPWARM_INTERVAL_S`, default `540`s / ~9 min; `0` disables). HEB's token
@@ -52,6 +45,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   automated browser).
 
 ### Fixed
+- `store_search`: HEB retired the `StoreSearch` persisted query (every call failed
+  with "hash is no longer valid"). Store search now uses the store picker's
+  `StorePickerSearch` operation (`address: String!`, `radius: Int!`), which returns
+  the same `searchStoresByAddress` shape but without `storeFulfillments` or phone.
+  One follow-up `SearchStoresByNearbyStore` call, centered on the nearest result
+  with a radius that reaches every result, fills curbside/delivery support back in,
+  and each store now also reports `services` (HEB's fulfillment channels, e.g.
+  `DELIVERY_TO_HOME`) and `next_available_timeslot`. That lookup is best effort and
+  skips hash self-heal; if it fails, stores keep the old defaults. Missing phone
+  numbers are now `null` instead of `""`.
 - **Keep-warm now backs off when the account is hot (self-cool, not self-cook):**
   HEB's Incapsula flags accounts that get hammered — once hot it returns HTTP 401
   to the headless refresh, and refreshing on a FIXED cadence into a hot account

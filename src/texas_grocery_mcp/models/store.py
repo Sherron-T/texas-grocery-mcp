@@ -30,7 +30,13 @@ class Store(BaseModel):
     hours: StoreHours | None = Field(default=None, description="Operating hours")
     services: list[str] = Field(
         default_factory=list,
-        description="Available services (curbside, delivery, pharmacy)",
+        description="Fulfillment channels HEB lists for the store, e.g. CURBSIDE_PICKUP, "
+        "DELIVERY_TO_HOME, PICK_UP_IN_STORE (empty if unknown)",
+    )
+    next_available_timeslot: str | None = Field(
+        default=None,
+        description="Next open timeslot HEB's store picker reports (ISO 8601, UTC); "
+        "None if unknown or all slots are full",
     )
     latitude: float | None = Field(default=None, description="Store latitude")
     longitude: float | None = Field(default=None, description="Store longitude")

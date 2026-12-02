@@ -46,6 +46,8 @@ async def store_search(
                 "phone": s.phone,
                 "supports_curbside": s.supports_curbside,
                 "supports_delivery": s.supports_delivery,
+                "services": s.services,
+                "next_available_timeslot": s.next_available_timeslot,
             }
             for s in result.stores
         ],

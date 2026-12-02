@@ -148,6 +148,175 @@ def test_retired_store_search_op_is_gone():
     assert len(DEFAULT_PERSISTED_QUERIES["StorePickerSearch"]) == 64
 
 
+def _picker_store(number, name, distance, fulfillments=None, timeslot=None):
+    """A StoreResult in the shape both store-picker ops return (2026-12-01)."""
+    store = {
+        "storeNumber": number,
+        "name": name,
+        "address": {
+            "streetAddress": "1 MAIN ST",
+            "locality": "MELISSA",
+            "region": "TX",
+            "postalCode": "75454",
+        },
+        "latitude": 33.26,
+        "longitude": -96.59,
+    }
+    if fulfillments is not None:
+        store["storeFulfillments"] = [{"name": n} for n in fulfillments]
+    result = {"distanceMiles": distance, "store": store}
+    if timeslot is not None:
+        result["nextAvailableTimeslot"] = timeslot
+    return result
+
+
+class TestStoreSearchDetails:
+    """search_stores fills in what StorePickerSearch no longer returns."""
+
+    @pytest.fixture
+    def geocoded(self):
+        from unittest.mock import AsyncMock, patch
+
+        from texas_grocery_mcp.services.geocoding import GeocodingResult, GeocodingService
+
+        geo = GeocodingResult(
+            latitude=33.2890042,
+            longitude=-96.5632525,
+            city="Melissa",
+            state="TX",
+            postcode="75454",
+            display_name="Melissa, TX",
+        )
+        with patch("texas_grocery_mcp.clients.graphql.GeocodingService") as cls:
+            service = AsyncMock()
+            service.geocode = AsyncMock(return_value=geo)
+            cls.return_value = service
+            cls.haversine_miles = GeocodingService.haversine_miles  # keep real distances
+            yield
+
+    @staticmethod
+    def _route(picker_stores, nearby):
+        """Mock the graphql endpoint, answering by operationName; record requests."""
+        import json
+
+        sent = []
+
+        def answer(request):
+            body = json.loads(request.content)
+            sent.append(body)
+            if body["operationName"] == "StorePickerSearch":
+                return Response(
+                    200, json={"data": {"searchStoresByAddress": {"stores": picker_stores}}}
+                )
+            return nearby
+
+        respx.post("https://www.heb.com/graphql").mock(side_effect=answer)
+        return sent
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_fills_fulfillment_services_and_timeslot(self, client, geocoded):
+        sent = self._route(
+            [
+                _picker_store(808, "H-E-B Melissa", 2.76),
+                _picker_store(794, "H-E-B McKinney", 12.6),
+                _picker_store(999, "Not In Nearby", 9.0),
+            ],
+            Response(
+                200,
+                json={
+                    "data": {
+                        "searchStoresByNearbyStore": {
+                            "stores": [
+                                _picker_store(
+                                    808,
+                                    "H-E-B Melissa",
+                                    0,
+                                    ["CURBSIDE_PICKUP", "ALCOHOL_DELIVERY"],
+                                    {
+                                        "fetched": True,
+                                        "timeslot": "2026-12-01T20:00:00.000Z",
+                                        "allTimeslotsFull": False,
+                                    },
+                                ),
+                                _picker_store(
+                                    794,
+                                    "H-E-B McKinney",
+                                    10.0,
+                                    ["PICK_UP_IN_STORE"],
+                                    {"fetched": True, "timeslot": "x", "allTimeslotsFull": True},
+                                ),
+                            ]
+                        }
+                    }
+                },
+            ),
+        )
+
+        result = await client.search_stores(address="75454", radius_miles=10)
+
+        nearby_req = [b for b in sent if b["operationName"] == "SearchStoresByNearbyStore"]
+        assert len(nearby_req) == 1
+        # centered on the nearest result; radius covers 10 mi + its 2.76 mi
+        assert nearby_req[0]["variables"] == {"nearbyStoreId": 808, "radius": 13}
+        assert nearby_req[0]["extensions"]["persistedQuery"]["sha256Hash"] == PERSISTED_QUERIES[
+            "SearchStoresByNearbyStore"
+        ]
+
+        by_id = {s.store_id: s for s in result.stores}
+        melissa = by_id["808"]
+        assert melissa.supports_curbside is True
+        assert melissa.supports_delivery is True
+        assert melissa.services == ["ALCOHOL_DELIVERY", "CURBSIDE_PICKUP"]
+        assert melissa.next_available_timeslot == "2026-12-01T20:00:00.000Z"
+        assert melissa.phone is None
+
+        mckinney = by_id["794"]
+        assert mckinney.supports_curbside is False  # in-store pickup only
+        assert mckinney.supports_delivery is False
+        assert mckinney.next_available_timeslot is None  # all slots full
+
+        missing = by_id["999"]  # left out of the nearby results: defaults kept
+        assert missing.supports_curbside is True
+        assert missing.services == []
+        assert missing.next_available_timeslot is None
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_details_failure_keeps_results_and_skips_self_heal(
+        self, client, geocoded, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        self_heal = AsyncMock(return_value=True)
+        monkeypatch.setattr(client, "_try_self_heal", self_heal)
+        self._route(
+            [_picker_store(808, "H-E-B Melissa", 2.76)],
+            Response(200, json={"errors": [{"message": "PersistedQueryNotFound"}]}),
+        )
+
+        result = await client.search_stores(address="75454", radius_miles=10)
+
+        assert [s.store_id for s in result.stores] == ["808"]
+        assert result.stores[0].supports_curbside is True  # parser default
+        assert result.stores[0].services == []
+        assert result.error is None
+        self_heal.assert_not_called()
+
+    def test_next_timeslot(self, client):
+        ok = {"fetched": True, "timeslot": "2026-12-01T20:00:00.000Z", "allTimeslotsFull": False}
+        assert client._next_timeslot({"nextAvailableTimeslot": ok}) == ok["timeslot"]
+        for slot in (
+            {**ok, "allTimeslotsFull": True},
+            {**ok, "fetched": False},
+            {**ok, "timeslot": ""},
+            None,
+            "nope",
+        ):
+            assert client._next_timeslot({"nextAvailableTimeslot": slot}) is None
+        assert client._next_timeslot({}) is None
+
+
 @pytest.mark.asyncio
 @respx.mock
 async def test_typeahead_success(client):
