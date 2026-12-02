@@ -66,7 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   One follow-up `SearchStoresByNearbyStore` call, centered on the nearest result
   with a radius that reaches every result, fills curbside/delivery support back in,
   and each store now also reports `services` (HEB's fulfillment channels, e.g.
-  `DELIVERY_TO_HOME`) and `next_available_timeslot`. That lookup is best effort and
+  `DELIVERY_TO_HOME`) and `next_available_timeslot` (store-local clock time, despite
+  HEB's trailing `Z`). That lookup is best effort and
   skips hash self-heal; if it fails, stores keep the old defaults. Missing phone
   numbers are now `null` instead of `""`.
 - **Keep-warm now backs off when the account is hot (self-cool, not self-cook):**

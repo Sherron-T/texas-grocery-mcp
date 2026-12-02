@@ -35,8 +35,9 @@ class Store(BaseModel):
     )
     next_available_timeslot: str | None = Field(
         default=None,
-        description="Next open timeslot HEB's store picker reports (ISO 8601, UTC); "
-        "None if unknown or all slots are full",
+        description="Next open timeslot as HEB's store picker reports it, e.g. "
+        "'2026-12-02T07:00:00.000Z'. Despite the trailing Z, the clock time is the "
+        "store's local time (7:00 AM there). None if unknown or all slots are full",
     )
     latitude: float | None = Field(default=None, description="Store latitude")
     longitude: float | None = Field(default=None, description="Store longitude")

@@ -906,7 +906,13 @@ class HEBGraphQLClient:
 
     @staticmethod
     def _next_timeslot(store_result: dict[str, Any]) -> str | None:
-        """ISO timestamp of the next open timeslot, or None if unknown or all full."""
+        """Next open timeslot as HEB sends it, or None if unknown or all full.
+
+        HEB formats it like ``2026-12-01T20:00:00.000Z`` but the clock time is
+        store-local, not UTC: observed at 18:37 CST it reported 20:00, which as
+        UTC would be 14:00 CST, hours in the past for a "next" slot. Passed
+        through unchanged; the field description tells callers how to read it.
+        """
         slot = store_result.get("nextAvailableTimeslot")
         if not isinstance(slot, dict) or not slot.get("fetched") or slot.get("allTimeslotsFull"):
             return None
