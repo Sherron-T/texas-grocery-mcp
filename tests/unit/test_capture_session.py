@@ -158,6 +158,19 @@ class TestPairOperationCalls:
         assert cs.pair_operation_calls("GET", GRAPHQL_URL, body, {}, self.OPS) == []
         assert cs.pair_operation_calls("POST", "https://x/api", body, {}, self.OPS) == []
 
+    def test_star_records_every_named_op(self) -> None:
+        req = [_op("cartItemV2", "a"), _op("CouponClip", "b"), {"variables": {}}]
+        resp = [{"data": 1}, {"data": 2}, {"data": 3}]
+
+        calls = cs.pair_operation_calls(
+            "POST", GRAPHQL_URL, json.dumps(req), resp, frozenset({"*"})
+        )
+
+        assert [(c["operationName"], c["response"]) for c in calls] == [
+            ("cartItemV2", {"data": 1}),
+            ("CouponClip", {"data": 2}),
+        ]
+
     def test_parse_ops(self) -> None:
         assert cs._parse_ops(" A, B ,,") == frozenset({"A", "B"})
         assert cs._parse_ops(None) == frozenset()

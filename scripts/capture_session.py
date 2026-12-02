@@ -171,13 +171,17 @@ def pair_operation_calls(
     entries are matched by position; a single request has a single response.
     Each result holds ``operationName``, ``sha256Hash``, ``variables`` and
     ``response`` (``None`` if the response had no entry at that position).
+    ``"*"`` in ``ops`` matches every named operation.
     """
     entries = _graphql_entries(method, url, post_data)
     batched = len(entries) > 1 or (bool(entries) and isinstance(response_body, list))
     responses = response_body if batched and isinstance(response_body, list) else [response_body]
+    match_all = "*" in ops
     calls: list[dict[str, Any]] = []
     for i, entry in enumerate(entries):
-        if not isinstance(entry, dict) or entry.get("operationName") not in ops:
+        if not isinstance(entry, dict) or not isinstance(entry.get("operationName"), str):
+            continue
+        if not match_all and entry["operationName"] not in ops:
             continue
         calls.append(
             {
@@ -359,7 +363,9 @@ async def _capture(args: argparse.Namespace) -> CaptureResult:
         request = response.request
         try:
             post_data = request.post_data
-            if not post_data or not any(op in post_data for op in dump_ops):
+            if not post_data:
+                return
+            if "*" not in dump_ops and not any(op in post_data for op in dump_ops):
                 return
             body = await response.json()
         except Exception:  # noqa: BLE001 — non-JSON body / page gone; never crash the listener
@@ -484,7 +490,8 @@ def main() -> None:
         default=None,
         metavar="OP[,OP...]",
         help="also save the full request variables and response of these GraphQL "
-        "operations (comma-separated), for adapting the client when HEB changes one",
+        "operations (comma-separated; '*' for all), for adapting the client when HEB "
+        "changes one",
     )
     ap.add_argument(
         "--dump-out",
@@ -545,7 +552,7 @@ def main() -> None:
         write_private_json(dump_path, result.calls)
         seen = sorted({c["operationName"] for c in result.calls})
         print(f"wrote {dump_path}: {len(result.calls)} call(s) of {seen or 'none'}")
-        if missing := sorted(dump_ops - set(seen)):
+        if missing := sorted(dump_ops - set(seen) - {"*"}):
             print(f"  not seen: {', '.join(missing)}")
 
 
