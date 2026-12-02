@@ -86,6 +86,22 @@ a real/residential IP passes the anti-bot; the captured session then drives the
 API and is kept warm by `session_refresh`. This is the reliable monthly-ish
 recovery when the session truly expires.
 
+**Durable alternative — sign in for the mobile API (`tokens.json`):** even with a
+good captured session, www.heb.com answers scripted requests with HTTP 401 /
+"Error 15" whenever the account looks busy, which breaks product search and cart.
+HEB's mobile API isn't behind that wall. Sign in once and the server uses it for
+product search/details, cart, curbside slots and orders, refreshing the token on
+its own:
+```bash
+# Chrome with remote debugging, as above, then:
+uv run --directory /path/to/texas-grocery-mcp --extra browser python scripts/oauth_login.py
+# Sign in in the tab it opens; it saves tokens.json next to auth.json (0600).
+# Restart the MCP server.
+```
+The sign-in identifies as HEB's iOS app (its OAuth client ID). If the script
+doesn't catch the `com.heb.myheb://oauth2redirect?code=...` redirect, press Enter
+and paste it from DevTools > Network.
+
 ---
 
 ### "Security challenge detected" / WAF Block

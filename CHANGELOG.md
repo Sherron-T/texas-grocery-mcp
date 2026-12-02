@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hashes into the `HashStore` overrides file and lists which
   `DEFAULT_PERSISTED_QUERIES` ops are still missing. Recovers rotated hashes when
   the headless self-heal is blocked.
+- `scripts/oauth_login.py` — the missing one-time sign-in for the mobile (bearer)
+  API path: opens HEB's OAuth/PKCE sign-in in your remote-debugging Chrome, catches
+  the `com.heb.myheb://oauth2redirect` app-link redirect (302, JS, or popup), checks
+  `state`, exchanges the code and writes `tokens.json` (0600). Falls back to pasting
+  the redirect URL. New `oauth.parse_redirect` / `oauth.stamp_tokens` helpers.
+- Bearer token refresh is serialized across processes (`tokens.json.lock`) and
+  re-reads the file under the lock: HEB rotates the refresh token on every use, so
+  two server processes refreshing at once would replay a used refresh token.
 - `capture_session.py --dump-ops OP[,OP...]` (`--dump-out`, default `op_dump.json`
   next to `--out`, mode 0600): also saves the request variables and response of the
   named GraphQL operations, matched up in batched requests, for adapting the client

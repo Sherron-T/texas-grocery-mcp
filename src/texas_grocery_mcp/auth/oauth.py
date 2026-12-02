@@ -31,7 +31,8 @@ import os
 import secrets
 import time
 import uuid
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -154,6 +155,44 @@ class OAuthError(Exception):
     """An HEB OIDC token-endpoint error."""
 
 
+def parse_redirect(value: str, expected_state: str | None = None) -> str:
+    """Return the authorization code from the IdP's redirect.
+
+    ``value`` is the ``com.heb.myheb://oauth2redirect?code=...&state=...`` URL
+    (or any URL carrying those query params), or a bare code. Raises
+    ``OAuthError`` if the IdP sent an ``error``, if there's no code, or if the
+    redirect's ``state`` doesn't match ``expected_state`` (a redirect from some
+    other sign-in attempt; never exchange it).
+    """
+    from urllib.parse import parse_qs, urlsplit
+
+    value = value.strip()
+    if "?" not in value and "=" not in value:
+        if not value:
+            raise OAuthError("No authorization code given")
+        return value  # a bare code: nothing to check state against
+    query = parse_qs(urlsplit(value).query or value.split("?", 1)[-1])
+    if "error" in query:
+        detail = query.get("error_description", [""])[0]
+        raise OAuthError(f"Sign-in failed: {query['error'][0]} {detail}".strip())
+    code = query.get("code", [""])[0]
+    if not code:
+        raise OAuthError("Redirect has no 'code' parameter")
+    state = query.get("state", [None])[0]
+    if expected_state is not None and state != expected_state:
+        raise OAuthError("Redirect 'state' doesn't match this sign-in; start over")
+    return code
+
+
+def stamp_tokens(tokens: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+    """Record ``obtained_at`` / ``expires_at`` so expiry survives restarts."""
+    now = time.time() if now is None else now
+    tokens["obtained_at"] = now
+    exp = datetime.fromtimestamp(now + float(tokens.get("expires_in", 1800) or 1800), tz=UTC)
+    tokens["expires_at"] = exp.isoformat().replace("+00:00", "Z")
+    return tokens
+
+
 # --- token store (the bearer "session"): tokens.json on the auth volume --------
 
 TOKENS_FILENAME = "tokens.json"
@@ -220,20 +259,46 @@ def ensure_access_token(auth_dir: Path) -> str | None:
     if _expires_at_epoch(tokens) - time.time() > _REFRESH_SKEW_S:
         access: str = tokens["access_token"]
         return access
-    rt = tokens.get("refresh_token")
-    if not rt:
+    if not tokens.get("refresh_token"):
         return tokens.get("access_token")  # can't refresh; try the (maybe stale) token
-    try:
-        fresh = refresh_tokens(rt)
-    except OAuthError:
+
+    # More than one server process can share tokens.json (one per MCP client).
+    # HEB rotates the refresh token on every use, so two processes refreshing at
+    # once would send an already-used token, which IdPs may treat as theft and
+    # answer by revoking the session. Refresh under an exclusive lock, and
+    # re-read first: if another process just refreshed, use its tokens.
+    with _refresh_lock(auth_dir):
+        tokens = load_tokens(auth_dir) or tokens
+        if _expires_at_epoch(tokens) - time.time() > _REFRESH_SKEW_S:
+            return tokens.get("access_token")
+        rt = tokens.get("refresh_token")
+        if not rt:
+            return tokens.get("access_token")
+        try:
+            fresh = refresh_tokens(rt)
+        except OAuthError:
+            return tokens.get("access_token")
+        # Merge + stamp, preserving any fields HEB omits on refresh (e.g. refresh_token).
+        tokens.update({k: v for k, v in fresh.items() if v})
+        tokens["expires_in"] = fresh.get("expires_in", 1800)
+        stamp_tokens(tokens)
+        save_tokens(auth_dir, tokens)
         return tokens.get("access_token")
-    # Merge + stamp, preserving any fields HEB omits on refresh (e.g. refresh_token).
-    tokens.update({k: v for k, v in fresh.items() if v})
-    now = time.time()
-    tokens["obtained_at"] = now
-    exp = datetime.fromtimestamp(
-        now + float(fresh.get("expires_in", 1800) or 1800), tz=UTC
-    )
-    tokens["expires_at"] = exp.isoformat().replace("+00:00", "Z")
-    save_tokens(auth_dir, tokens)
-    return tokens.get("access_token")
+
+
+@contextmanager
+def _refresh_lock(auth_dir: Path) -> Iterator[None]:
+    """Exclusive cross-process lock on ``tokens.json.lock`` (no-op without fcntl)."""
+    try:
+        import fcntl
+    except ImportError:  # Windows: single-process use is the common case there
+        yield
+        return
+    lock_path = tokens_path(auth_dir).with_suffix(".json.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
