@@ -208,9 +208,10 @@ MCP_INSTRUCTIONS = """
    Treat availability as unknown after suggestions or a blocked search.
 3. Use `shopping_plan(view="pickup")` for curbside and its `in_store_view` for an aisle trip.
    The pickup view checks current cart quantities when signed in. The in-store view groups only
-   locations H-E-B returned and leaves missing locations unknown. Pass household allergies and
-   dietary preferences to `shopping_plan`. It suppresses recommendations when details conflict
-   with or cannot verify a restriction. Ask the user to check product labels for allergy safety.
+   locations H-E-B returned and leaves missing locations unknown. Pass
+   dietary preferences to `shopping_plan`. It suppresses recommendations when
+   product labels don't confirm a preference. Nothing here checks allergens, so never
+   describe a product as safe for an allergy.
    Alternative products are searched only when `allow_substitutions=true`. Show them as choices
    and add one only when the user has opted into that substitution.
    `shopping_plan` checks digital coupons. Set `clip_matched_coupons=true` only when asked to clip

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from texas_grocery_mcp.auth.session import ensure_session, is_authenticated
 from texas_grocery_mcp.models.product import Product, ProductSearchResult
@@ -30,11 +30,18 @@ _ALIASES = (
     {"heavy cream", "heavy whipping cream"},
 )
 _STOP_WORDS = {"and", "for", "from", "fresh", "large", "small", "the", "with"}
+_IRREGULAR_PLURALS = {"leaves": "leaf", "loaves": "loaf", "halves": "half", "knives": "knife"}
+# Below the 0.58 needed for an automatic recommendation, so the user picks.
+_UNCERTAIN_TYPE_MAX_SCORE = 0.5
 _PRODUCT_ID = re.compile(r"^suggestion-", re.IGNORECASE)
 
 
 class ShoppingIngredient(BaseModel):
     """One combined ingredient from one or more selected recipes."""
+
+    # Reject unknown fields: a removed or misspelled one (e.g. "allergies") must
+    # not be dropped silently as if it had been checked.
+    model_config = ConfigDict(extra="forbid")
 
     ingredient: str = Field(min_length=1, description="Ingredient name and form")
     quantity: int = Field(default=1, ge=1, le=99, description="Packages needed")
@@ -43,7 +50,6 @@ class ShoppingIngredient(BaseModel):
     preferred_size: str | None = None
     required_terms: list[str] = Field(default_factory=list)
     excluded_terms: list[str] = Field(default_factory=list)
-    allergies: list[str] = Field(default_factory=list)
     dietary_preferences: list[str] = Field(default_factory=list)
     recipe_names: list[str] = Field(default_factory=list)
     alternatives: list[str] = Field(default_factory=list)
@@ -58,12 +64,41 @@ def _normalize_text(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", normalized.lower()).strip()
 
 
-def _tokens(value: str) -> set[str]:
-    return {
-        token
+def _singular(token: str) -> str:
+    """Reduce a plural to a shared form so "egg" matches "eggs".
+
+    Only has to be consistent: singular and plural must map to the same string.
+    """
+    if token in _IRREGULAR_PLURALS:
+        return _IRREGULAR_PLURALS[token]
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 4 and token.endswith("ie"):  # cookie(s) -> cooky
+        return token[:-2] + "y"
+    if len(token) > 4 and token.endswith(("oes", "shes", "ches", "xes", "sses")):
+        return token[:-2]
+    if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        return token[:-1]
+    return token
+
+
+def _words(value: str) -> list[str]:
+    return [
+        _singular(token)
         for token in _normalize_text(value).split()
         if len(token) > 1 and token not in _STOP_WORDS
-    }
+    ]
+
+
+def _tokens(value: str) -> set[str]:
+    return set(_words(value))
+
+
+def _product_type(name: str) -> str | None:
+    """The product's main noun: "cereal" in "Rice Krispies Cereal, 12 oz"."""
+    head = re.split(r",|\s[-\u2013]\s|\s(?:in|with|for|from)\s", name, maxsplit=1, flags=re.I)[0]
+    words = [word for word in _words(head) if not any(char.isdigit() for char in word)]
+    return words[-1] if words else None
 
 
 def _expanded_tokens(value: str) -> set[str]:
@@ -85,7 +120,7 @@ def _score_product(
     ingredient: ShoppingIngredient,
     product: Product,
     search: ProductSearchResult,
-    safety: dict[str, Any],
+    dietary: dict[str, Any],
     query: str,
 ) -> dict[str, Any]:
     requested_terms = _expanded_tokens(" ".join([query, *ingredient.required_terms]))
@@ -111,6 +146,11 @@ def _score_product(
             score += 0.12
             reasons.append("Preferred package size matches")
 
+    product_type = _product_type(product.name)
+    if product_type and product_type not in requested_terms:
+        score = min(score, _UNCERTAIN_TYPE_MAX_SCORE)
+        reasons.append(f"Looks like a different product type ({product_type})")
+
     blocked_terms = _tokens(" ".join(ingredient.excluded_terms)) & product_terms
     if blocked_terms:
         score = 0.0
@@ -131,9 +171,9 @@ def _score_product(
         score = max(0.0, score - 0.2)
         reasons.append("Store availability could not be verified")
 
-    if safety["status"] != "compatible":
+    if dietary["status"] != "compatible":
         score = 0.0
-        reasons.append(safety["message"])
+        reasons.append(dietary["message"])
 
     if not product.product_id or not product.sku or _PRODUCT_ID.match(product.product_id or ""):
         score = 0.0
@@ -145,7 +185,7 @@ def _score_product(
         and bool(product.sku)
         and not _PRODUCT_ID.match(product.product_id or "")
         and availability == "available"
-        and safety["status"] == "compatible"
+        and dietary["status"] == "compatible"
     )
     return {
         "product_id": product.product_id,
@@ -164,7 +204,7 @@ def _score_product(
         "has_coupon": product.has_coupon,
         "match_score": round(min(score, 1.0), 3),
         "match_reasons": reasons,
-        "safety": safety,
+        "dietary": dietary,
     }
 
 
@@ -188,67 +228,23 @@ def _location_sort_key(value: str) -> tuple[int, int, str]:
     return (1, 0, value.lower())
 
 
-def _safety_result(
-    ingredient: ShoppingIngredient,
-    product: Product,
-    details: Any | None,
-) -> dict[str, Any]:
-    restrictions = [*ingredient.allergies, *ingredient.dietary_preferences]
-    if not restrictions:
-        return {"status": "compatible", "message": "No item-specific restrictions"}
-
-    detail_ingredients = getattr(details, "ingredients", None) if details else None
-    warning = getattr(details, "safety_warning", None) if details else None
-    attributes = getattr(details, "dietary_attributes", None) if details else None
-    evidence = " ".join(
-        [
-            product.name,
-            product.brand or "",
-            " ".join(product.ingredients or []),
-            detail_ingredients or "",
-            warning or "",
-            " ".join(attributes or []),
-        ]
-    )
-    normalized_evidence = _normalize_text(evidence)
-
-    listed_conflicts = [
-        restriction
-        for restriction in ingredient.allergies
-        if _normalize_text(restriction) in normalized_evidence
+def _dietary_result(ingredient: ShoppingIngredient, details: Any | None) -> dict[str, Any]:
+    """Whether H-E-B's dietary labels cover every requested preference."""
+    if not ingredient.dietary_preferences:
+        return {"status": "compatible", "message": "No dietary preferences"}
+    attributes = (getattr(details, "dietary_attributes", None) if details else None) or []
+    unknown = [
+        preference
+        for preference in ingredient.dietary_preferences
+        if not any(_normalize_text(preference) in _normalize_text(label) for label in attributes)
     ]
-    if listed_conflicts:
-        return {
-            "status": "incompatible",
-            "message": "Product information mentions a restricted allergen",
-            "conflicts": listed_conflicts,
-        }
-
-    unknown_allergies = [
-        restriction
-        for restriction in ingredient.allergies
-        if not detail_ingredients and not product.ingredients
-    ]
-    unknown_diet = [
-        restriction
-        for restriction in ingredient.dietary_preferences
-        if not any(
-            _normalize_text(restriction) in _normalize_text(attribute)
-            for attribute in attributes or []
-        )
-    ]
-    unknown = [*unknown_allergies, *unknown_diet]
     if unknown:
         return {
             "status": "unknown",
-            "message": "Product details do not verify all allergy or dietary requirements",
+            "message": "Product labels do not confirm all dietary preferences",
             "needs_review": unknown,
         }
-    return {
-        "status": "compatible",
-        "message": "No listed conflict found in available product details",
-        "label_check_required": bool(ingredient.allergies),
-    }
+    return {"status": "compatible", "message": "Dietary preferences match product labels"}
 
 
 async def _details_for_restricted_product(
@@ -257,7 +253,7 @@ async def _details_for_restricted_product(
     store_id: str,
     ingredient: ShoppingIngredient,
 ) -> Any | None:
-    if not (ingredient.allergies or ingredient.dietary_preferences) or not product.product_id:
+    if not ingredient.dietary_preferences or not product.product_id:
         return None
     try:
         return await client.get_product_details(product.product_id, store_id)
@@ -276,8 +272,8 @@ async def _rank_search(
     ranked = []
     for product in search.products:
         details = await _details_for_restricted_product(client, product, store_id, ingredient)
-        safety = _safety_result(ingredient, product, details)
-        ranked.append(_score_product(ingredient, product, search, safety, query))
+        dietary = _dietary_result(ingredient, details)
+        ranked.append(_score_product(ingredient, product, search, dietary, query))
     ranked.sort(
         key=lambda candidate: (
             candidate["match_score"],
@@ -310,10 +306,6 @@ async def shopping_plan(
     view: Annotated[
         Literal["pickup", "in_store"], Field(description="Pickup basket or in-store aisle list.")
     ] = "pickup",
-    allergies: Annotated[
-        list[str] | None,
-        Field(description="Household allergens to check for every item."),
-    ] = None,
     dietary_preferences: Annotated[
         list[str] | None,
         Field(description="Diet labels such as vegan, organic, or gluten-free."),
@@ -336,7 +328,8 @@ async def shopping_plan(
     Show a few ranked product options. A product is marked as the recommended
     match only when its ingredient terms, store availability, and restrictions
     support a confident selection. Alternatives are searched only when opted in.
-    Product locations are reported only when H-E-B provides them.
+    Product locations are reported only when H-E-B provides them. This tool does
+    not check allergens.
     """
     effective_store = str(store_id or StateManager.get_default_store_id() or "").strip()
     if not effective_store:
@@ -355,7 +348,6 @@ async def shopping_plan(
             "code": "AUTH_REQUIRED",
             "message": "Sign in to clip digital coupons.",
         }
-    allergies = allergies or []
     dietary_preferences = dietary_preferences or []
 
     client = _get_client()
@@ -366,7 +358,6 @@ async def shopping_plan(
     for ingredient in items:
         ingredient = ingredient.model_copy(
             update={
-                "allergies": list(dict.fromkeys([*ingredient.allergies, *allergies])),
                 "dietary_preferences": list(
                     dict.fromkeys(
                         [
@@ -392,7 +383,7 @@ async def shopping_plan(
         clear_match = bool(
             best
             and best["match_score"] >= 0.58
-            and best["safety"]["status"] == "compatible"
+            and best["dietary"]["status"] == "compatible"
             and (runner_up is None or best["match_score"] - runner_up["match_score"] >= 0.12)
         )
         recommended = best if clear_match else None
@@ -409,7 +400,7 @@ async def shopping_plan(
                     {**option, "substitution_for": ingredient.ingredient}
                     for option in options[:2]
                     if option["availability"] == "available"
-                    and option["safety"]["status"] == "compatible"
+                    and option["dietary"]["status"] == "compatible"
                 )
 
         if find_coupons and is_authenticated():
@@ -600,7 +591,7 @@ async def shopping_plan(
         if find_coupons
         else {"matches": [], "clip_requested": False},
         "note": (
-            "Verify product package sizes and allergy labels. "
+            "Verify product package sizes. Allergens are not checked. "
             "Missing aisle data is shown as unknown."
         ),
     }

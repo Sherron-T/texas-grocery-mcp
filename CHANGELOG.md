@@ -53,6 +53,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   automated browser).
 
 ### Fixed
+- `session_status` no longer reports "expired" when saved app tokens are in use. It
+  reports `sign_in_method` and `website_session_valid` separately; `store_change`
+  still needs the website session.
+- `shopping_plan` matching treats singular and plural alike ("egg" / "Large Eggs"),
+  and offers a different product type (Rice Krispies Cereal for "rice") as an option
+  rather than recommending it.
+- `shopping_plan` no longer accepts `allergies`: its text check called milk compatible
+  with a dairy allergy. Unknown ingredient fields are now rejected instead of ignored.
 - **Coupons work again (mobile API).** `coupon_list`, `coupon_search`,
   `coupon_categories` and `coupon_clipped` read the website's server-rendered coupon
   pages, which www.heb.com blocks for scripted clients ("Error 15"). With

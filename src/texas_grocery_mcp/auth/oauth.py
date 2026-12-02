@@ -246,6 +246,14 @@ def _expires_at_epoch(tokens: dict[str, Any]) -> float:
     return (obtained or time.time()) + expires_in
 
 
+def has_usable_tokens(auth_dir: Path) -> bool:
+    """Whether saved tokens can still sign in: unexpired, or renewable. No network."""
+    tokens = load_tokens(auth_dir)
+    if not tokens:
+        return False
+    return bool(tokens.get("refresh_token")) or _expires_at_epoch(tokens) > time.time()
+
+
 def ensure_access_token(auth_dir: Path) -> str | None:
     """Return a valid bearer access token, refreshing + persisting if near expiry.
 

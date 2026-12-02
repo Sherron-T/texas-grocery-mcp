@@ -14,6 +14,7 @@ from texas_grocery_mcp.auth.browser_refresh import (
     refresh_session_with_browser,
 )
 from texas_grocery_mcp.auth.credentials import CredentialError, CredentialStore
+from texas_grocery_mcp.auth.oauth import has_usable_tokens
 from texas_grocery_mcp.auth.session import (
     check_session_freshness,
     get_session_account_email,
@@ -37,9 +38,12 @@ async def session_status() -> dict[str, Any]:
     - expires_at: ISO timestamp of expiration
     - message: Human-readable status
     - credentials_stored: Whether HEB credentials are saved for auto-login
+    - sign_in_method: "app_tokens", "website_session", or null
+    - website_session_valid: Whether the website session (auth.json) is valid
 
-    Use this to check session health before operations or to decide
-    when to proactively refresh.
+    With saved app tokens, search, cart and coupon tools use them and renew them
+    as needed, so an expired website session needs no refresh. store_change still
+    needs website_session_valid. This reads saved state; it doesn't contact HEB.
     """
     status = get_session_status()
 
@@ -52,15 +56,37 @@ async def session_status() -> dict[str, Any]:
     cred_store = CredentialStore(auth_dir)
     cred_info = cred_store.get_storage_info()
 
-    return {
-        # Lifecycle status (new fields)
-        "authenticated": status["authenticated"],
+    website_valid = status["authenticated"]
+    lifecycle: dict[str, Any] = {
+        "authenticated": website_valid,
         "needs_refresh": status["needs_refresh"],
         "refresh_recommended": status["refresh_recommended"],
         "time_remaining_hours": status["time_remaining_hours"],
         "expires_at": status["expires_at"],
-        "reese84_present": status["reese84_present"],
         "message": status["message"],
+        "sign_in_method": "website_session" if website_valid else None,
+    }
+    if has_usable_tokens(auth_dir):
+        lifecycle.update(
+            authenticated=True,
+            needs_refresh=False,
+            refresh_recommended=False,
+            # The website session's clock doesn't apply to tokens that renew themselves.
+            time_remaining_hours=None,
+            expires_at=None,
+            message="Signed in with saved app tokens, which renew when used. "
+            + (
+                "The website session is also valid."
+                if website_valid
+                else "The website session has expired; only store_change needs it."
+            ),
+            sign_in_method="app_tokens",
+        )
+
+    return {
+        **lifecycle,
+        "reese84_present": status["reese84_present"],
+        "website_session_valid": website_valid,
         # Basic info
         "auth_path": basic_info.get("auth_path"),
         "store_id": basic_info.get("store_id"),
