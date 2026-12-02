@@ -9,6 +9,7 @@ from texas_grocery_mcp.state import StateManager
 
 if TYPE_CHECKING:
     from texas_grocery_mcp.clients.graphql import HEBGraphQLClient
+    from texas_grocery_mcp.models import CouponSearchResult
 
 # Category name to ID mapping for convenience
 CATEGORY_IDS = {
@@ -63,6 +64,14 @@ def _resolve_category(category: str | None) -> int | None:
 
     # Look up by name (case-insensitive)
     return CATEGORY_IDS.get(category.lower())
+
+
+def _with_error(response: dict[str, Any], result: "CouponSearchResult") -> dict[str, Any]:
+    """Say why a coupon lookup came back empty instead of returning a bare []."""
+    if result.error:
+        response["error"] = True
+        response["message"] = f"HEB coupon lookup failed: {result.error}"
+    return response
 
 
 @ensure_session
@@ -142,7 +151,7 @@ async def coupon_list(
     if category:
         response["filtered_by"] = category
 
-    return response
+    return _with_error(response, result)
 
 
 @ensure_session
@@ -209,12 +218,10 @@ async def coupon_search(
 
         coupons_data.append(coupon_dict)
 
-    return {
-        "coupons": coupons_data,
-        "count": result.count,
-        "total": result.total,
-        "query": query,
-    }
+    return _with_error(
+        {"coupons": coupons_data, "count": result.count, "total": result.total, "query": query},
+        result,
+    )
 
 
 @ensure_session
@@ -240,10 +247,9 @@ async def coupon_categories() -> dict[str, Any]:
     result = await client.get_coupons(limit=1)  # Just need categories
 
     if not result.categories:
-        return {
-            "categories": [],
-            "note": "No categories available. Try again later.",
-        }
+        return _with_error(
+            {"categories": [], "note": "No categories available. Try again later."}, result
+        )
 
     categories_data = [
         {
@@ -374,8 +380,7 @@ async def coupon_clipped(
 
         coupons_data.append(coupon_dict)
 
-    return {
-        "clipped_coupons": coupons_data,
-        "count": result.count,
-        "total": result.total,
-    }
+    return _with_error(
+        {"clipped_coupons": coupons_data, "count": result.count, "total": result.total},
+        result,
+    )

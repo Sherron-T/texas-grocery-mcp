@@ -53,6 +53,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   automated browser).
 
 ### Fixed
+- **Coupons work again (mobile API).** `coupon_list`, `coupon_search`,
+  `coupon_categories` and `coupon_clipped` read the website's server-rendered coupon
+  pages, which www.heb.com blocks for scripted clients ("Error 15"). With
+  `tokens.json` they now use the app's `searchCouponsV2` (filters `storeIds`,
+  `productCategories`, `text`, `clippedStatus`; input schema read from HEB's own
+  validation errors). `coupon_clip` sends the website's `CouponClip` (fresh hash,
+  `{userIsLoggedIn, id}`, returns `data.clip`) to the mobile endpoint and checks the
+  returned `clippedStatus`. Lookup failures now come back as `error`/`message`
+  instead of an empty list or "No categories available".
+- **`cart_add` / `cart_remove` / `cart_add_many` over the mobile API.** The app's
+  `addItemToCartV2` hash is only intermittently cached; the fallback is the website's
+  `cartItemV2` (fresh hash), which takes different variables
+  (`{userIsLoggedIn, productId, skuId, quantity}`, captured 2026-12-01).
+  `_execute_bearer_query` takes `web_variables` for that case.
+- Default web hashes refreshed from a live capture: `cartItemV2`, `CouponClip`,
+  `typeaheadContent`, `ShopNavigation`.
 - **Mobile (bearer) calls failing with `PersistedQueryNotFound`.** HEB's persisted
   queries behave like an Apollo APQ cache, not a fixed registry: whether a hash
   resolves varies request to request (live: orderHistory 4 of 5, cartV2 0 of 5, the

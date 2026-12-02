@@ -65,20 +65,25 @@ class PersistedQueryNotFoundError(Exception):
 # below tracks rotations at runtime and persists overrides so we don't
 # need a code release every time.
 DEFAULT_PERSISTED_QUERIES = {
-    "ShopNavigation": "0e669423cef683226cb8eb295664619c8e0f95945734e0a458095f51ee89efb3",
+    "ShopNavigation": "53197129989f3555e560f3d11a85ebff9a2abe9d9cf6f7f10a8c93feda9503b2",
     "alertEntryPoint": "3e3ccd248652e8fce4674d0c5f3f30f2ddc63da277bfa0ff36ea9420e5dffd5e",
     # Captured from www.heb.com 2026-12-01 (the old 7b033aba... had rotated).
     # Also the fallback for the mobile cartV2 query, which returns the same cartV2.
     "cartEstimated": "6fe27067d208dd9c09e8e415742309b3f8fc40718e8268d21b4a6c8a593ff11b",
-    "typeaheadContent": "1ed956c0f10efcfc375321f33c40964bc236fff1397a4e86b7b53cb3b18ad329",
-    "cartItemV2": "ade8ec1365c185244d42f9cc4c13997fec4b633ac3c38ff39558df92b210c6d0",
+    # typeaheadContent, cartItemV2, CouponClip, ShopNavigation: captured from
+    # www.heb.com 2026-12-01; the previous defaults were no longer cached by HEB.
+    "typeaheadContent": "2c4ce4e9058185bc75dc3c24f3904e2c60cf7f15a7c316e6688dd7d7a8a22531",
+    # Add/update/remove (quantity 0) a cart item. Also the fallback for the mobile
+    # addItemToCartV2; both return data.addItemToCartV2.
+    "cartItemV2": "24691bf045980bb96ae0af1a64526dd467ff6bf59e1a359bec4344c2d91d4ffc",
     # Store search by address/ZIP/city. Replaced the retired "StoreSearch" op
     # (captured from the www.heb.com store picker, 2026-12-01).
     "StorePickerSearch": "d01171c692206f9adb03f98c71c28d6dfc5613654c950d85041fb6aa9eff8d3b",
     # Stores around a store number, with storeFulfillments + next timeslot.
     # Used to fill in what StorePickerSearch no longer returns.
     "SearchStoresByNearbyStore": "2c19f91781797fbf882eca5ac495c320d6a7122e70d10e42ab13154e91ce464c",
-    "CouponClip": "88b18ac22cee98372428d9a91d759ffb5e919026ee61c747f9f88d11336b846b",
+    # Variables {userIsLoggedIn, id}; returns data.clip. Works on the mobile endpoint.
+    "CouponClip": "003aacae134158c4341b4c75c0e5b74478be91abe51fc66689268b3d8310e454",
     # Store change mutation - changes the active pickup store.
     # Captured 2026-12-01 (the old 8fa3c683... had rotated).
     "SelectPickupFulfillment": "78da07f76d90a384b22d42c2057637e8731133eefb2249a267a0b87569f42353",
@@ -92,9 +97,9 @@ DEFAULT_PERSISTED_QUERIES = {
 # When OAuth bearer tokens are present (tokens.json on the auth volume), operations
 # go to HEB's MOBILE API edge with a Bearer token instead of www.heb.com + reese84
 # cookies. That host has no Incapsula challenge, so it works regardless of anti-bot
-# heat. Mobile persisted-query hashes are back-compat-stable (HEB can't break old app
-# installs), so we hardcode them (from iHildy/heb-sdk-unofficial). See
-# auth/oauth.py + ~/.claude/plans/heb-oauth-pkce-adoption.md.
+# heat. Hashes come from iHildy/heb-sdk-unofficial, but they are NOT permanent: HEB
+# resolves them from a per-server cache, so _execute_bearer_query retries and falls
+# back to the website's hash for the same operation. See auth/oauth.py.
 MOBILE_GRAPHQL_ENDPOINT = "https://api-edge.heb-ecom-api.hebdigital-prd.com/graphql"
 MOBILE_USER_AGENT = "MyHEB/5.9.0.60733 (iOS 18.7.2; iPhone16,2) CFNetwork/1.0 Darwin/24.6.0"
 # web operation name -> (mobile operation name, mobile sha256 hash)
@@ -127,6 +132,20 @@ MOBILE_OPS: dict[str, tuple[str, str]] = {
     "orderDetails": (
         "orderDetails",
         "bd1ba9beb2e4af8a4099965d1b4ce455d28532e8b727d490f3a7df6486d5508f",
+    ),
+    # Coupon search: variables {searchRequests: [{filters: CouponSearchFilterV2,
+    # sortOrder?, limit?}], isAuthenticated, limit}. Filter fields (from HEB's own
+    # validation error, 2026-12-01): couponTypes, text, storeIds, categories,
+    # productCategories, clippedStatus, redemptionAvailability, marketingTypes,
+    # personalizationStatuses, printStatuses, justForYou, weeklyAd.
+    "searchCouponsV2": (
+        "searchCouponsV2",
+        "9167a6a0455d21aa581bd0d46326d797d3f65b2262569c1641a4db57943e87c4",
+    ),
+    # No app operation is known for clipping; the website's works on this endpoint.
+    "CouponClip": (
+        "CouponClip",
+        "003aacae134158c4341b4c75c0e5b74478be91abe51fc66689268b3d8310e454",
     ),
 }
 # Shopping context used for mobile/bearer pricing + availability.
@@ -2190,6 +2209,14 @@ class HEBGraphQLClient:
                     "quantity": quantity,
                     "skuId": sku_id,
                 },
+                # The website's cartItemV2 (fallback hash) takes these instead
+                # (captured 2026-12-01); quantity 0 removes the item.
+                web_variables={
+                    "userIsLoggedIn": True,
+                    "productId": product_id,
+                    "skuId": sku_id,
+                    "quantity": quantity,
+                },
             )
 
         auth_client = await self._get_authenticated_client()
@@ -2221,7 +2248,10 @@ class HEBGraphQLClient:
         return self._bearer_client
 
     async def _execute_bearer_query(
-        self, web_operation: str, variables: dict[str, Any]
+        self,
+        web_operation: str,
+        variables: dict[str, Any],
+        web_variables: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run a persisted query against the MOBILE bearer endpoint (no Incapsula).
 
@@ -2238,6 +2268,9 @@ class HEBGraphQLClient:
         Instead, on PersistedQueryNotFound this tries the website's hash for the
         same operation (the web and mobile endpoints share one cache, and
         ``PERSISTED_QUERIES`` holds captured web hashes), then retries the round.
+
+        ``web_variables`` are sent with the website hash when its query takes
+        different variables than the app's (e.g. cartItemV2 vs addItemToCartV2).
         """
         from texas_grocery_mcp.auth.oauth import ensure_access_token
 
@@ -2262,9 +2295,14 @@ class HEBGraphQLClient:
                 if round_no:
                     await asyncio.sleep(_BEARER_PQ_RETRY_DELAY_S * round_no)
                 for op_name, sha in candidates:
+                    is_web_hash = sha != mobile_hash
                     payload = {
                         "operationName": op_name,
-                        "variables": variables,
+                        "variables": (
+                            web_variables
+                            if is_web_hash and web_variables is not None
+                            else variables
+                        ),
                         "extensions": {"persistedQuery": {"version": 1, "sha256Hash": sha}},
                     }
                     resp = await client.post(MOBILE_GRAPHQL_ENDPOINT, json=payload, headers=headers)
@@ -2850,6 +2888,11 @@ class HEBGraphQLClient:
         Returns:
             CouponSearchResult with coupons and metadata
         """
+        if self._bearer_available():
+            return await self._search_coupons_bearer(
+                category_id=category_id, search_query=search_query, limit=limit
+            )
+
         auth_client = await self._get_authenticated_client()
         if not auth_client:
             logger.warning("Coupon fetch requires authentication for full data")
@@ -3046,6 +3089,79 @@ class HEBGraphQLClient:
             digital_only=digital_only,
         )
 
+    async def _search_coupons_bearer(
+        self,
+        category_id: int | None = None,
+        search_query: str | None = None,
+        limit: int = 60,
+        clipped_only: bool = False,
+    ) -> CouponSearchResult:
+        """Coupons via the mobile ``searchCouponsV2`` query (no Incapsula).
+
+        The website's coupon pages are server-rendered HTML that www.heb.com
+        blocks for scripted clients ("Error 15"); the app's coupon search isn't
+        behind that wall. Filters are scoped to the default store, as on the site.
+        """
+        from texas_grocery_mcp.state import StateManager
+
+        filters: dict[str, Any] = {}
+        store_id = StateManager.get_default_store_id() or get_settings().heb_default_store
+        with suppress(TypeError, ValueError):
+            if store_id:
+                filters["storeIds"] = [int(store_id)]
+        if category_id:
+            filters["productCategories"] = [int(category_id)]
+        if search_query and search_query.strip():
+            filters["text"] = [search_query.strip()]
+        if clipped_only:
+            filters["clippedStatus"] = "CLIPPED"
+        size = max(1, min(int(limit), 60))
+
+        try:
+            data = await self._execute_bearer_query(
+                "searchCouponsV2",
+                {"searchRequests": [{"filters": filters}], "isAuthenticated": True, "limit": size},
+            )
+        except (httpx.HTTPError, GraphQLError) as e:
+            logger.error("Coupon search failed", error=str(e))
+            return CouponSearchResult(coupons=[], count=0, total=0, error=str(e))
+        if data.get("error"):
+            return CouponSearchResult(
+                coupons=[], count=0, total=0, error=str(data.get("message", "Login required"))
+            )
+
+        result = data.get("searchCouponsV2") or {}
+        coupons: list[Coupon] = []
+        for item in (result.get("couponPage") or {}).get("coupons") or []:
+            coupon = self._parse_coupon_v2(item) if isinstance(item, dict) else None
+            if coupon:
+                coupons.append(coupon)
+        info = result.get("info") or {}
+        categories = [
+            CouponCategory(id=int(c["filter"]), name=str(c.get("displayName") or c["filter"]))
+            for c in (info.get("filterCounts") or {}).get("productCategories") or []
+            if isinstance(c, dict) and isinstance(c.get("filter"), int)
+        ]
+        total = info.get("total")
+        return CouponSearchResult(
+            coupons=coupons,
+            count=len(coupons),
+            total=total if isinstance(total, int) else len(coupons),
+            categories=categories,
+        )
+
+    def _parse_coupon_v2(self, item: dict[str, Any]) -> Coupon | None:
+        """Parse a mobile ``CouponV2`` by mapping its field names onto the SSR parser's."""
+        normalized = {
+            **item,
+            "type": item.get("couponType") or item.get("type") or "NORMAL",
+            "expirationDate": item.get("lastValidCSTRedemptionDate") or item.get("expirationDate"),
+            # searchCouponsV2 doesn't select redemptionStatus; listed coupons are usable.
+            "redemptionStatus": item.get("redemptionStatus", "REDEEMABLE"),
+            "printStatuses": item.get("printStatuses") or [],
+        }
+        return self._parse_coupon_item(normalized)
+
     async def clip_coupon(self, coupon_id: int) -> dict[str, Any]:
         """Clip a coupon to the user's account.
 
@@ -3055,38 +3171,42 @@ class HEBGraphQLClient:
         Returns:
             Result dict with success/error status
         """
-        auth_client = await self._get_authenticated_client()
-        if not auth_client:
-            return {
-                "error": True,
-                "code": "NOT_AUTHENTICATED",
-                "message": "Login required to clip coupons",
-            }
-
+        variables = {"userIsLoggedIn": True, "id": coupon_id}
         try:
-            result = await self._execute_persisted_query_with_client(
-                auth_client,
-                "CouponClip",
-                {
-                    "userIsLoggedIn": True,
-                    "id": coupon_id,
-                },
-            )
-
-            # Check if the mutation succeeded
-            clip_result = result.get("clipCoupon", {})
-            if clip_result:
-                return {
-                    "success": True,
-                    "coupon_id": coupon_id,
-                    "message": "Coupon clipped successfully!",
-                }
+            if self._bearer_available():
+                result = await self._execute_bearer_query("CouponClip", variables)
+                if result.get("error"):
+                    return result
             else:
+                auth_client = await self._get_authenticated_client()
+                if not auth_client:
+                    return {
+                        "error": True,
+                        "code": "NOT_AUTHENTICATED",
+                        "message": "Login required to clip coupons",
+                    }
+                result = await self._execute_persisted_query_with_client(
+                    auth_client, "CouponClip", variables
+                )
+
+            # The mutation returns the coupon as data.clip (older builds: clipCoupon).
+            clip_result = result.get("clip") or result.get("clipCoupon") or {}
+            status = clip_result.get("clippedStatus") if isinstance(clip_result, dict) else None
+            if status and status != "CLIPPED":
                 return {
-                    "success": True,
+                    "error": True,
+                    "code": "CLIP_FAILED",
+                    "message": f"HEB reported the coupon as {status} after clipping.",
                     "coupon_id": coupon_id,
-                    "message": "Coupon clipped.",
                 }
+            response: dict[str, Any] = {
+                "success": True,
+                "coupon_id": coupon_id,
+                "message": "Coupon clipped successfully!" if status else "Coupon clipped.",
+            }
+            if isinstance(clip_result, dict) and clip_result.get("description"):
+                response["description"] = clip_result["description"]
+            return response
 
         except GraphQLError as e:
             error_msg = str(e)
@@ -3124,6 +3244,9 @@ class HEBGraphQLClient:
         Returns:
             CouponSearchResult with clipped coupons
         """
+        if self._bearer_available():
+            return await self._search_coupons_bearer(clipped_only=True, limit=limit)
+
         auth_client = await self._get_authenticated_client()
         if not auth_client:
             logger.warning("Clipped coupons require authentication")

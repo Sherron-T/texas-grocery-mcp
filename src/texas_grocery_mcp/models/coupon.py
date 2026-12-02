@@ -8,7 +8,10 @@ class CouponCategory(BaseModel):
 
     id: int = Field(description="Category ID")
     name: str = Field(description="Category display name")
-    count: int = Field(description="Number of coupons in this category")
+    count: int | None = Field(
+        default=None,
+        description="Number of coupons in this category (None if HEB doesn't report it)",
+    )
 
 
 class Coupon(BaseModel):
@@ -41,4 +44,8 @@ class CouponSearchResult(BaseModel):
     categories: list[CouponCategory] = Field(
         default_factory=list,
         description="Available categories",
+    )
+    error: str | None = Field(
+        default=None,
+        description="Why no coupons came back, if HEB returned an error",
     )
