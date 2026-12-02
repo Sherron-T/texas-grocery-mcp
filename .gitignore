@@ -49,6 +49,7 @@ auth.json
 tokens.json
 browser_ua.txt
 hash_overrides.json
+op_dump.json
 
 # Scratch / local notes
 docs/.scratch/

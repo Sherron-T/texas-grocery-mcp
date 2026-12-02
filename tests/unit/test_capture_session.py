@@ -107,6 +107,72 @@ class TestExtractPersistedHashes:
         assert cs.extract_persisted_hashes("POST", url, body) == {"cartEstimated": "abc"}
 
 
+class TestPairOperationCalls:
+    OPS = frozenset({"StorePickerSearch"})
+
+    def test_single_request_pairs_with_whole_response(self) -> None:
+        req = _op("StorePickerSearch", "h1")
+        req["variables"] = {"address": "75454"}
+        resp = {"data": {"stores": [1, 2]}}
+
+        calls = cs.pair_operation_calls("POST", GRAPHQL_URL, json.dumps(req), resp, self.OPS)
+
+        assert calls == [
+            {
+                "operationName": "StorePickerSearch",
+                "sha256Hash": "h1",
+                "variables": {"address": "75454"},
+                "response": resp,
+            }
+        ]
+
+    def test_batched_request_pairs_by_position(self) -> None:
+        req = [_op("cartEstimated", "a"), _op("StorePickerSearch", "b")]
+        resp = [{"data": "cart"}, {"data": "stores"}]
+
+        calls = cs.pair_operation_calls("POST", GRAPHQL_URL, json.dumps(req), resp, self.OPS)
+
+        assert [c["response"] for c in calls] == [{"data": "stores"}]
+
+    def test_single_entry_batch_with_array_response(self) -> None:
+        req = [_op("StorePickerSearch", "b")]
+        resp = [{"data": "stores"}]
+
+        calls = cs.pair_operation_calls("POST", GRAPHQL_URL, json.dumps(req), resp, self.OPS)
+
+        assert calls[0]["response"] == {"data": "stores"}
+
+    def test_short_batched_response_gives_none(self) -> None:
+        req = [_op("cartEstimated", "a"), _op("StorePickerSearch", "b")]
+
+        calls = cs.pair_operation_calls(
+            "POST", GRAPHQL_URL, json.dumps(req), [{"data": "cart"}], self.OPS
+        )
+
+        assert calls[0]["response"] is None
+
+    def test_other_ops_and_non_graphql_ignored(self) -> None:
+        body = json.dumps(_op("cartEstimated", "a"))
+        assert cs.pair_operation_calls("POST", GRAPHQL_URL, body, {}, self.OPS) == []
+        body = json.dumps(_op("StorePickerSearch", "b"))
+        assert cs.pair_operation_calls("GET", GRAPHQL_URL, body, {}, self.OPS) == []
+        assert cs.pair_operation_calls("POST", "https://x/api", body, {}, self.OPS) == []
+
+    def test_parse_ops(self) -> None:
+        assert cs._parse_ops(" A, B ,,") == frozenset({"A", "B"})
+        assert cs._parse_ops(None) == frozenset()
+
+    def test_write_private_json_is_owner_only(self, tmp_path: Path) -> None:
+        path = tmp_path / "op_dump.json"
+        path.write_text("old")
+        path.chmod(0o644)
+
+        cs.write_private_json(path, [{"a": 1}])
+
+        assert json.loads(path.read_text()) == [{"a": 1}]
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
 class TestHashOverridesFile:
     def test_default_path_is_next_to_out(self, tmp_path: Path) -> None:
         out = tmp_path / "auth" / "auth.json"
@@ -216,3 +282,25 @@ class TestMain:
             "StoreSearch": "new",
             "cartEstimated": "fresh",
         }
+        assert not (out.parent / "op_dump.json").exists()  # only with --dump-ops
+
+    def test_dump_ops_writes_private_dump(
+        self, paths: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out, _ = paths
+        monkeypatch.setattr(
+            "sys.argv",
+            ["capture_session.py", "--out", str(out), "--dump-ops", "StorePickerSearch"],
+        )
+        call = {"operationName": "StorePickerSearch", "variables": {}, "response": {"x": 1}}
+
+        async def finished(args: object) -> object:
+            return cs.CaptureResult(state={"cookies": []}, user_agent=None, calls=[call])
+
+        monkeypatch.setattr(cs, "_capture", finished)
+
+        cs.main()
+
+        dump = out.parent / "op_dump.json"
+        assert json.loads(dump.read_text()) == [call]
+        assert dump.stat().st_mode & 0o777 == 0o600

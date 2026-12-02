@@ -78,6 +78,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -85,9 +86,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from playwright.async_api import Page, Request
+    from playwright.async_api import Page, Request, Response
 
 HASH_OVERRIDES_FILENAME = "hash_overrides.json"
+OP_DUMP_FILENAME = "op_dump.json"
 
 # What to do in the browser to make HEB's frontend fire each known operation.
 # Only used to make the "still missing" report actionable.
@@ -97,7 +99,7 @@ OPERATION_HINTS: dict[str, str] = {
     "cartEstimated": "open your cart",
     "typeaheadContent": "type in the product search box",
     "cartItemV2": "add an item to the cart or change a quantity",
-    "StoreSearch": "search for a store by address or ZIP",
+    "StorePickerSearch": "open the store picker and search a ZIP or city",
     "CouponClip": "clip a coupon",
     "SelectPickupFulfillment": "change your store (re-selecting your current one works)",
 }
@@ -108,10 +110,28 @@ While logged in to heb.com there:
   1. Open your cart                     (cartEstimated)
   2. Change your store                  (SelectPickupFulfillment)
      - re-selecting your current store is enough
-  3. Use store search: search a ZIP or address in the store picker  (StoreSearch)
+  3. In that store picker, search a ZIP or city  (StorePickerSearch)
 New operations are listed below as they are seen.
 Press Enter here when you're done.
 """
+
+
+def _graphql_entries(method: str, url: str, post_data: str | bytes | None) -> list[Any]:
+    """Operation objects in a GraphQL POST body (batched or single), else ``[]``."""
+    if method.upper() != "POST" or "graphql" not in url.lower() or not post_data:
+        return []
+    try:
+        body: Any = json.loads(post_data)
+    except ValueError:  # JSONDecodeError and UnicodeDecodeError
+        return []
+    return body if isinstance(body, list) else [body]
+
+
+def _persisted_hash(entry: dict[str, Any]) -> str | None:
+    extensions = entry.get("extensions")
+    persisted = extensions.get("persistedQuery") if isinstance(extensions, dict) else None
+    sha = persisted.get("sha256Hash") if isinstance(persisted, dict) else None
+    return sha if isinstance(sha, str) and sha else None
 
 
 def extract_persisted_hashes(
@@ -125,24 +145,47 @@ def extract_persisted_hashes(
     ``extensions.persistedQuery.sha256Hash`` are skipped, and a body that
     isn't JSON yields ``{}``.
     """
-    if method.upper() != "POST" or "graphql" not in url.lower() or not post_data:
-        return {}
-    try:
-        body: Any = json.loads(post_data)
-    except ValueError:  # JSONDecodeError and UnicodeDecodeError
-        return {}
-    entries = body if isinstance(body, list) else [body]
     found: dict[str, str] = {}
-    for entry in entries:
+    for entry in _graphql_entries(method, url, post_data):
         if not isinstance(entry, dict):
             continue
         op = entry.get("operationName")
-        extensions = entry.get("extensions")
-        persisted = extensions.get("persistedQuery") if isinstance(extensions, dict) else None
-        sha = persisted.get("sha256Hash") if isinstance(persisted, dict) else None
-        if isinstance(op, str) and op and isinstance(sha, str) and sha:
+        sha = _persisted_hash(entry)
+        if isinstance(op, str) and op and sha:
             found[op] = sha
     return found
+
+
+def pair_operation_calls(
+    method: str,
+    url: str,
+    post_data: str | bytes | None,
+    response_body: Any,
+    ops: frozenset[str] | set[str],
+) -> list[dict[str, Any]]:
+    """Pair request entries for the named ops with their response entries.
+
+    For a batched request the response is an array in the same order, so
+    entries are matched by position; a single request has a single response.
+    Each result holds ``operationName``, ``sha256Hash``, ``variables`` and
+    ``response`` (``None`` if the response had no entry at that position).
+    """
+    entries = _graphql_entries(method, url, post_data)
+    batched = len(entries) > 1 or (bool(entries) and isinstance(response_body, list))
+    responses = response_body if batched and isinstance(response_body, list) else [response_body]
+    calls: list[dict[str, Any]] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict) or entry.get("operationName") not in ops:
+            continue
+        calls.append(
+            {
+                "operationName": entry["operationName"],
+                "sha256Hash": _persisted_hash(entry),
+                "variables": entry.get("variables"),
+                "response": responses[i] if i < len(responses) else None,
+            }
+        )
+    return calls
 
 
 def default_hashes_path(out: str | Path) -> Path:
@@ -181,6 +224,15 @@ def write_hash_overrides(path: Path, overrides: dict[str, str]) -> None:
     """Write overrides in the format ``HashStore`` reads and writes."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(overrides, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def write_private_json(path: Path, data: Any) -> None:
+    """Write JSON readable only by you (0600); dumps can hold searched addresses."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # also tighten a pre-existing file
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
 
 
 def _known_operations() -> list[str] | None:
@@ -260,6 +312,11 @@ class CaptureResult:
     state: dict[str, Any]
     user_agent: str | None
     hashes: dict[str, str] = field(default_factory=dict)
+    calls: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _parse_ops(value: str | None) -> frozenset[str]:
+    return frozenset(op.strip() for op in (value or "").split(",") if op.strip())
 
 
 async def _capture(args: argparse.Namespace) -> CaptureResult:
@@ -271,6 +328,8 @@ async def _capture(args: argparse.Namespace) -> CaptureResult:
     from playwright.async_api import async_playwright
 
     captured: dict[str, str] = {}
+    dump_ops = _parse_ops(args.dump_ops)
+    calls: list[dict[str, Any]] = []
 
     def on_request(request: Request) -> None:
         try:
@@ -282,8 +341,23 @@ async def _capture(args: argparse.Namespace) -> CaptureResult:
                 print(f"  + {op}", flush=True)
             captured[op] = sha
 
+    async def on_response(response: Response) -> None:
+        request = response.request
+        try:
+            post_data = request.post_data
+            if not post_data or not any(op in post_data for op in dump_ops):
+                return
+            body = await response.json()
+        except Exception:  # noqa: BLE001 — non-JSON body / page gone; never crash the listener
+            return
+        for call in pair_operation_calls(request.method, request.url, post_data, body, dump_ops):
+            calls.append(call)
+            print(f"  * recorded {call['operationName']} request + response", flush=True)
+
     def watch(page: Page) -> None:
         page.on("request", on_request)
+        if dump_ops:
+            page.on("response", on_response)
 
     async with async_playwright() as p:
         browser = await p.chromium.connect_over_cdp(args.cdp_url)
@@ -332,7 +406,9 @@ async def _capture(args: argparse.Namespace) -> CaptureResult:
         # Disconnects from Chrome; it does not close the browser you started.
         await browser.close()
 
-    return CaptureResult(state=state, user_agent=user_agent, hashes=dict(captured))
+    return CaptureResult(
+        state=state, user_agent=user_agent, hashes=dict(captured), calls=list(calls)
+    )
 
 
 def _write_session(args: argparse.Namespace, out_path: Path, result: CaptureResult) -> None:
@@ -391,6 +467,19 @@ def main() -> None:
         f"(default: {HASH_OVERRIDES_FILENAME} next to --out)",
     )
     ap.add_argument(
+        "--dump-ops",
+        default=None,
+        metavar="OP[,OP...]",
+        help="also save the full request variables and response of these GraphQL "
+        "operations (comma-separated), for adapting the client when HEB changes one",
+    )
+    ap.add_argument(
+        "--dump-out",
+        default=None,
+        help=f"where --dump-ops writes (default: {OP_DUMP_FILENAME} next to --out; "
+        "written mode 0600)",
+    )
+    ap.add_argument(
         "--origin-filter",
         default="heb.com",
         help="only capture localStorage for open pages whose URL contains this "
@@ -432,6 +521,19 @@ def main() -> None:
     if wrote:
         write_hash_overrides(hashes_path, merged)
     _report_hashes(hashes_path, existing, result.hashes, changed, wrote)
+
+    dump_ops = _parse_ops(args.dump_ops)
+    if dump_ops:
+        dump_path = (
+            Path(args.dump_out).expanduser()
+            if args.dump_out
+            else out_path.resolve().parent / OP_DUMP_FILENAME
+        )
+        write_private_json(dump_path, result.calls)
+        seen = sorted({c["operationName"] for c in result.calls})
+        print(f"wrote {dump_path}: {len(result.calls)} call(s) of {seen or 'none'}")
+        if missing := sorted(dump_ops - set(seen)):
+            print(f"  not seen: {', '.join(missing)}")
 
 
 if __name__ == "__main__":
