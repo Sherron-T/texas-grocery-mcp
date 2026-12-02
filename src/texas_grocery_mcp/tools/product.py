@@ -7,6 +7,7 @@ from pydantic import Field
 
 from texas_grocery_mcp.auth.session import ensure_session
 from texas_grocery_mcp.state import StateManager
+from texas_grocery_mcp.tools.params import StoreIdStr
 
 logger = structlog.get_logger()
 
@@ -34,7 +35,7 @@ async def product_search(
         ),
     ],
     store_id: Annotated[
-        str | None,
+        StoreIdStr | None,
         Field(
             description="Store ID for pricing/availability. Uses default if not provided."
         ),
@@ -208,7 +209,7 @@ async def product_search_batch(
         Field(description="List of search queries (e.g., ['milk', 'eggs', 'bread'])"),
     ],
     store_id: Annotated[
-        str | None,
+        StoreIdStr | None,
         Field(description="Store ID for pricing/availability. Uses default if not provided."),
     ] = None,
     limit_per_query: Annotated[
@@ -331,7 +332,7 @@ async def product_get(
         Field(description="Product ID from product_search results (e.g., '127074')")
     ],
     store_id: Annotated[
-        str | None,
+        StoreIdStr | None,
         Field(description="Store ID for pricing/availability. Uses default if not provided.")
     ] = None,
 ) -> dict[str, Any]:

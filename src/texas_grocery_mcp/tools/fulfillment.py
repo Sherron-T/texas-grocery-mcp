@@ -12,6 +12,7 @@ from pydantic import Field
 
 from texas_grocery_mcp.auth.session import ensure_session
 from texas_grocery_mcp.state import StateManager
+from texas_grocery_mcp.tools.params import StoreIdStr
 
 if TYPE_CHECKING:
     from texas_grocery_mcp.clients.graphql import HEBGraphQLClient
@@ -27,7 +28,7 @@ def _get_client() -> "HEBGraphQLClient":
 @ensure_session
 async def get_curbside_slots(
     store_id: Annotated[
-        str | None,
+        StoreIdStr | None,
         Field(description="Store ID. Uses the default store if not provided."),
     ] = None,
     days: Annotated[
@@ -53,7 +54,7 @@ async def reserve_curbside_slot(
         Field(description="Slot date from get_curbside_slots (e.g. '2026-05-25')"),
     ],
     store_id: Annotated[
-        str | None,
+        StoreIdStr | None,
         Field(description="Store ID. Uses the default store if not provided."),
     ] = None,
     confirm: Annotated[
