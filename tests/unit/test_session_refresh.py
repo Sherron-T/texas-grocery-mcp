@@ -1117,3 +1117,29 @@ class TestHardBlockDetection:
         assert resp["error"] == "heb_hard_block"
         assert "session_save_instructions" in resp["next_step"]
         assert "/tmp/x.png" in resp["screenshot_info"]
+
+
+class TestSaveStorageState:
+    """auth.json saves must be atomic: two server processes can save at once."""
+
+    @pytest.mark.asyncio
+    async def test_saves_atomically_with_secure_permissions(self, tmp_path):
+        import json
+        from unittest.mock import AsyncMock
+
+        from texas_grocery_mcp.auth.browser_refresh import _save_storage_state
+
+        auth = tmp_path / "auth" / "auth.json"
+        auth.parent.mkdir()
+        auth.write_text('{"cookies": [], "origins": []}}')  # the corrupt shape seen live
+        state = {"cookies": [{"name": "c", "value": "v"}], "origins": []}
+        context = AsyncMock()
+        context.storage_state = AsyncMock(return_value=state)
+
+        await _save_storage_state(context, auth)
+
+        # Fetched as a dict, never written by Playwright straight into the file.
+        context.storage_state.assert_awaited_once_with()
+        assert json.loads(auth.read_text()) == state
+        assert auth.stat().st_mode & 0o777 == 0o600
+        assert [p.name for p in auth.parent.iterdir()] == ["auth.json"]

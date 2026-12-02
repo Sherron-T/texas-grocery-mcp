@@ -276,6 +276,8 @@ class TestMain:
         cs.main()
 
         assert json.loads(out.read_text())["cookies"][0]["name"] == "c"
+        assert out.stat().st_mode & 0o777 == 0o600  # session cookies: owner only
+        assert not list(out.parent.glob(".auth.json.*.tmp"))  # atomic write left no temp
         assert (out.parent / "browser_ua.txt").read_text() == "UA/1.0"
         assert json.loads(hashes.read_text()) == {
             "CouponClip": "keep",

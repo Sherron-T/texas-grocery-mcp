@@ -154,6 +154,22 @@ def _detect_security_challenge_html(html: str) -> bool:
     )
 
 
+async def _save_storage_state(context: Any, auth_path: Path) -> None:
+    """Save the context's storage state to auth.json atomically, mode 0600.
+
+    Playwright's ``storage_state(path=...)`` writes straight into the target.
+    Two server processes saving at once (each MCP client runs its own
+    keep-warm loop) then interleave and corrupt the file, e.g. a complete
+    JSON object followed by a stray ``}``. Getting the state as a dict and
+    writing it via a unique temp file + rename means readers only ever see a
+    whole file.
+    """
+    from texas_grocery_mcp.utils.secure_file import write_secure_json
+
+    state = await context.storage_state()
+    write_secure_json(auth_path, state)
+
+
 def _detect_hard_block_html(html: str) -> bool:
     """Detect HEB's hard block page ("Error 15" / incident page).
 
@@ -486,13 +502,7 @@ async def refresh_session_with_browser(
                         )
 
                     logger.info("Saving session state", auth_path=str(auth_path))
-                    auth_path.parent.mkdir(parents=True, exist_ok=True)
-                    await context.storage_state(path=str(auth_path))
-
-                    # Ensure secure permissions on auth file
-                    from texas_grocery_mcp.utils.secure_file import ensure_secure_permissions
-
-                    ensure_secure_permissions(auth_path)
+                    await _save_storage_state(context, auth_path)
 
                     cookies = await context.cookies()
                     local_storage_count = await page.evaluate("() => window.localStorage.length")
@@ -639,13 +649,7 @@ async def refresh_session_with_browser(
                 await page.wait_for_timeout(5000)
 
                 logger.info("Saving session state", auth_path=str(auth_path))
-                auth_path.parent.mkdir(parents=True, exist_ok=True)
-                await context.storage_state(path=str(auth_path))
-
-                # Ensure secure permissions on auth file
-                from texas_grocery_mcp.utils.secure_file import ensure_secure_permissions
-
-                ensure_secure_permissions(auth_path)
+                await _save_storage_state(context, auth_path)
 
                 cookies = await context.cookies()
                 local_storage_count = await page.evaluate("() => window.localStorage.length")
@@ -1636,13 +1640,7 @@ async def _complete_login(
             pass
 
         # Save session
-        auth_path.parent.mkdir(parents=True, exist_ok=True)
-        await context.storage_state(path=str(auth_path))
-
-        # Ensure secure permissions on auth file
-        from texas_grocery_mcp.utils.secure_file import ensure_secure_permissions
-
-        ensure_secure_permissions(auth_path)
+        await _save_storage_state(context, auth_path)
 
         cookies = await context.cookies()
         local_storage_count = await page.evaluate("() => window.localStorage.length")

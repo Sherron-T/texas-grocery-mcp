@@ -45,6 +45,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   automated browser).
 
 ### Fixed
+- **`auth.json` corruption when two server processes save at once.** Each MCP client
+  (e.g. the Claude desktop app's chat and code sessions) runs its own server and
+  keep-warm loop. Session saves used Playwright's `storage_state(path=...)`, which
+  writes straight into the file, so simultaneous saves interleaved into a complete
+  JSON object plus leftover bytes ("Extra data" on load), and every auth-dependent
+  tool, refresh and self-heal then failed until a manual fix. All saves now go
+  through `write_secure_json`, which writes a unique temp file and renames it into
+  place (its temp name used to be shared, which let concurrent writers rename each
+  other's half-written file). `capture_session.py` writes `auth.json` the same way,
+  mode 0600.
+- Optional `store_id` parameters (`product_search`, `product_search_batch`,
+  `product_get`, `get_curbside_slots`, `reserve_curbside_slot`) accept a number.
+  Clients that drop the `anyOf: [string, null]` schema sent `808` as a JSON number
+  and got a validation error.
 - `store_search`: HEB retired the `StoreSearch` persisted query (every call failed
   with "hash is no longer valid"). Store search now uses the store picker's
   `StorePickerSearch` operation (`address: String!`, `radius: Int!`), which returns

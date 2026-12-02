@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+import tempfile
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -48,20 +49,20 @@ def write_secure_json(path: Path, data: Any, indent: int = 2) -> None:
             error=str(e),
         )
 
-    # Write to a temp file first, then rename (atomic on POSIX)
-    temp_path = path.with_suffix(".tmp")
+    # Write to a temp file first, then rename (atomic on POSIX). The temp name
+    # is unique per call: more than one server process can save the same file
+    # at once (e.g. two MCP clients each running the keep-warm loop), and a
+    # shared temp name let one writer rename the other's half-written file.
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temp_path = Path(temp_name)
 
     try:
-        # Create file with secure permissions using os.open
-        fd = os.open(
-            temp_path,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-            SECURE_FILE_MODE,
-        )
-
         try:
+            os.fchmod(fd, SECURE_FILE_MODE)  # mkstemp uses 0o600; make it explicit
             with os.fdopen(fd, "w") as f:
                 json.dump(data, f, indent=indent)
+                f.flush()
+                os.fsync(f.fileno())
         except Exception:
             # fd is closed by fdopen even on error, but if fdopen fails
             # we need to close it manually
@@ -69,7 +70,7 @@ def write_secure_json(path: Path, data: Any, indent: int = 2) -> None:
                 os.close(fd)
             raise
 
-        # Atomic rename
+        # Atomic rename: readers see the old file or the new one, never a mix
         os.replace(temp_path, path)
 
         logger.debug(

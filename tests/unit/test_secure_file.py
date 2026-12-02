@@ -83,9 +83,51 @@ class TestWriteSecureJson:
         with pytest.raises(TypeError):
             write_secure_json(test_file, {"bad": NotSerializable()})
 
-        # Temp file should be cleaned up
-        temp_file = test_file.with_suffix(".tmp")
-        assert not temp_file.exists()
+        # Temp file should be cleaned up (temp names are unique, so check the dir)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_concurrent_writers_never_leave_a_corrupt_file(self, tmp_path):
+        """Two server processes can save auth.json at once (one per MCP client).
+
+        Regression: a plain/shared-temp write let them interleave into a complete
+        JSON object followed by leftover bytes ("Extra data" on load).
+        """
+        import threading
+
+        test_file = tmp_path / "auth.json"
+        payloads = [{"cookies": ["x" * n]} for n in (10, 11, 500, 501)]
+        errors: list[BaseException] = []
+        stop = threading.Event()
+
+        def writer(payload):
+            try:
+                for _ in range(100):
+                    write_secure_json(test_file, payload)
+            except BaseException as e:
+                errors.append(e)
+
+        def reader():
+            while not stop.is_set():
+                if test_file.exists():
+                    try:
+                        assert json.loads(test_file.read_text()) in payloads
+                    except BaseException as e:
+                        errors.append(e)
+                        return
+
+        threads = [threading.Thread(target=writer, args=(p,)) for p in payloads]
+        check = threading.Thread(target=reader)
+        check.start()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        stop.set()
+        check.join()
+
+        assert errors == []
+        assert json.loads(test_file.read_text()) in payloads
+        assert [p.name for p in tmp_path.iterdir()] == ["auth.json"]  # no temp leftovers
 
 
 class TestEnsureSecurePermissions:

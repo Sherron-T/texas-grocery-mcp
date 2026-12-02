@@ -80,7 +80,9 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -227,12 +229,24 @@ def write_hash_overrides(path: Path, overrides: dict[str, str]) -> None:
 
 
 def write_private_json(path: Path, data: Any) -> None:
-    """Write JSON readable only by you (0600); dumps can hold searched addresses."""
+    """Write JSON readable only by you (0600), atomically.
+
+    Used for auth.json (session cookies) and op dumps (searched addresses).
+    It writes a unique temp file and renames it over ``path``: the MCP server
+    may be saving the same auth.json from its keep-warm loop at that moment,
+    and two plain writes can interleave into a corrupt file. The renamed file
+    is new, so a pre-existing file's looser mode doesn't carry over.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)  # also tighten a pre-existing file
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:  # mkstemp: mode 0600
+            json.dump(data, fh, indent=2)
+        os.replace(temp_name, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(temp_name)
+        raise
 
 
 def _known_operations() -> list[str] | None:
@@ -413,8 +427,7 @@ async def _capture(args: argparse.Namespace) -> CaptureResult:
 
 def _write_session(args: argparse.Namespace, out_path: Path, result: CaptureResult) -> None:
     state = result.state
-    with open(out_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=2)
+    write_private_json(out_path, state)
 
     # Write the captured browser's User-Agent next to auth.json. The MCP's
     # refresh browser + httpx API client read this so their UA matches the
