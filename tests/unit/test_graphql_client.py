@@ -774,6 +774,68 @@ async def test_select_store_handles_invalid_store_id():
         assert result.get("code") == "INVALID_STORE_ID"
 
 
+@pytest.mark.asyncio
+async def test_pickup_search_reports_availability_and_location(client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    pickup = {"id": "402", "productAvailability": ["CURBSIDE_PICKUP"]}
+    delivery = {"id": "401", "productAvailability": ["DELIVERY"]}
+    product = {"displayName": "White Rice", "productId": "123"}
+    items = [
+        {
+            **product,
+            "skus": [delivery, pickup],
+            "isAvailableForCheckout": True,
+            "productLocation": {"location": "Aisle 7"},
+        },
+        {**product, "skus": [delivery], "isAvailableForCheckout": True},
+        {**product, "skus": [pickup], "isAvailableForCheckout": False},
+        {**product, "skus": [pickup]},
+    ]
+    data = {
+        "productSearchPageV2": {
+            "layout": {"visualComponents": [{"__typename": "SearchGridV2", "items": items}]}
+        }
+    }
+    monkeypatch.setattr(client, "_bearer_available", lambda: True)
+    monkeypatch.setattr(client, "_execute_bearer_query", AsyncMock(return_value=data))
+
+    result = await client.search_products("rice & beans", "808")
+
+    assert result.authenticated is True
+    assert result.search_url == "https://www.heb.com/search?q=rice+%26+beans"
+    assert [product.available for product in result.products] == [True, False, False, False]
+    assert result.products[0].sku == "402"
+    assert result.products[0].aisle == "Aisle 7"
+    assert result.products[1].aisle is None
+
+
+@pytest.mark.asyncio
+async def test_product_details_keep_store_location_and_availability(client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    product = {
+        "displayName": "White Rice",
+        "productId": "123",
+        "skus": [{"id": "402", "productAvailability": ["CURBSIDE_PICKUP"]}],
+        "inventory": {"inventoryState": "IN_STOCK"},
+        "aisleBayDetails": {"description": "Aisle 7"},
+    }
+    monkeypatch.setattr(client, "_bearer_available", lambda: True)
+    monkeypatch.setattr(
+        client,
+        "_execute_bearer_query",
+        AsyncMock(return_value={"productDetailsPage": {"product": product}}),
+    )
+
+    details = await client.get_product_details("123", "808")
+
+    assert details is not None
+    assert details.store_id == 808
+    assert details.available is True
+    assert details.location == "Aisle 7"
+
+
 # --- order history (mobile/bearer) ------------------------------------------
 
 

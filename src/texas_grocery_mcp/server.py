@@ -35,6 +35,13 @@ from texas_grocery_mcp.tools.session import (
     session_save_instructions,
     session_status,
 )
+from texas_grocery_mcp.tools.shopping import (
+    shopping_history_compare,
+    shopping_history_get,
+    shopping_history_list,
+    shopping_history_save,
+    shopping_plan,
+)
 from texas_grocery_mcp.tools.store import (
     store_change,
     store_get_default,
@@ -188,62 +195,52 @@ async def lifespan(app: FastMCP) -> AsyncIterator[None]:
 
 
 MCP_INSTRUCTIONS = """
-## Texas Grocery MCP - Session Management
+## H-E-B groceries from a cookbook
 
-This MCP requires an authenticated HEB.com session for most operations.
+1. Read the cookbook attachment in your conversation. Use the recipes and servings requested,
+   combine shared ingredients, and honor the user's pantry and dietary preferences. The MCP tools
+   take product searches and selected SKUs. Keep the cookbook in the conversation.
+2. Use `store_get_default` or the store the user specified. Use `store_search` to find a store ID.
+   Convert recipe amounts to package counts, combine duplicates, and pass each ingredient with
+   its form, requested size, recipe names, and applicable restrictions to `shopping_plan`.
+   Review its ranked product options. Use `cart_eligible` products from the selected store only.
+   When top products are close or the match is uncertain, show a couple of options for the user.
+   Treat availability as unknown after suggestions or a blocked search.
+3. Use `shopping_plan(view="pickup")` for curbside and its `in_store_view` for an aisle trip.
+   The pickup view checks current cart quantities when signed in. The in-store view groups only
+   locations H-E-B returned and leaves missing locations unknown. Pass household allergies and
+   dietary preferences to `shopping_plan`. It suppresses recommendations when details conflict
+   with or cannot verify a restriction. Ask the user to check product labels for allergy safety.
+   Alternative products are searched only when `allow_substitutions=true`. Show them as choices
+   and add one only when the user has opted into that substitution.
+   `shopping_plan` checks digital coupons. Set `clip_matched_coupons=true` only when asked to clip
+   eligible coupons. Report coupons as clipped, already clipped, or failed.
+4. For an available MCP cart session, check `cart_check_auth`, then use `cart_add_many` with
+   `confirm: true`, `ensure_minimum: true`, and the search `store_id` when the user has asked you to
+   add items. Pass each item's `product_id`, `sku_id` (the search `sku`), and `quantity`.
+   With `ensure_minimum`, existing quantities count toward the requested package total. The
+   user's request to add groceries authorizes that cart action. Leave checkout and pickup
+   reservations for the user unless they ask for them separately.
+5. Use the H-E-B aisle or department returned for the selected store. If it is missing, use
+   `product_get` and check that the product's returned `store_id` matches the selected store, or
+   view the product page with that store selected in H-E-B. Report verified additions, items
+   already present, items skipped or unavailable, and any results or locations you could not
+   verify. Re-read `cart_get` or the H-E-B Cart before retrying an uncertain mutation or
+   switching to the browser.
+6. After the trip or pickup is complete, call `shopping_history_save` with the recipe names,
+   combined ingredients, quantities, and selected products. Use `shopping_history_list` and
+   `shopping_history_get` to repeat a saved week, and `shopping_history_compare` to compare lists.
 
-### Before using cart, coupon, or store_change tools:
-1. Call `session_status` to check authentication state
-2. If `authenticated: false` or `needs_refresh: true`, call `session_refresh`
-3. If session_refresh fails with headless mode, retry with `headless=False` for manual login
+### H-E-B website workflow
 
-### Session states:
-- `authenticated: true, needs_refresh: false` → Ready to use all tools
-- `authenticated: true, refresh_recommended: true` → Works but consider refreshing soon
-- `authenticated: false` or `needs_refresh: true` → Must refresh before cart/coupon operations
-
-### Tools that work WITHOUT authentication:
-- `store_search` - Find stores by address
-- `product_search` / `product_search_batch` - Search products (uses local store default)
-- `product_get` - Get detailed product info (ingredients, nutrition, warnings)
-- `session_status` - Check session state
-- `session_refresh` - Refresh/login
-
-### Tools that REQUIRE authentication:
-- `store_change` - Change store on HEB.com account
-- `cart_get`, `cart_add`, `cart_add_many`, `cart_remove` - Cart operations
-- `coupon_list`, `coupon_clip`, `coupon_clipped` - Coupon operations
-
-### Typical workflow:
-1. `session_status` → Check if authenticated
-2. If not authenticated: `session_refresh(headless=False)` → User logs in via browser
-3. `store_search("address")` → Find nearby stores
-4. `store_change(store_id)` → Set preferred store
-5. `product_search("query")` → Search for products
-6. `cart_add(sku)` → Add to cart
-
-### Automatic Login (Optional)
-Save your HEB credentials once for automatic login when sessions expire:
-
-1. `session_save_credentials(email, password)` → Store credentials securely
-2. Now `session_refresh` will auto-login when session expires
-3. `session_clear_credentials()` → Remove stored credentials if needed
-
-### Human Handoff (Login/CAPTCHA/2FA/WAF)
-When login requires human action (login form, CAPTCHA, 2FA, or a bot/WAF interstitial),
-`session_refresh` returns immediately with:
-- `status: "human_action_required"` - Clear indicator that human action is needed
-- `action: "login" | "captcha" | "2fa" | "waf"` - What type of action is needed
-- `screenshot_path: "/tmp/heb-login-<action>-123456.png"` - Screenshot of what's shown
-
-**Workflow when human action is required:**
-1. `session_refresh` returns with `status: "human_action_required"`
-2. Read the screenshot at `screenshot_path` to see what's shown
-3. Tell the user what's needed (log in, solve CAPTCHA, enter 2FA, or clear the WAF prompt)
-4. User completes the action in the browser window that's open
-5. User tells you "done" when finished
-6. Call `session_refresh()` again to continue the login
-7. Repeat until `status: "success"` or `status: "failed"`
+If an MCP search or cart action is unavailable, use ordinary navigation on HEB.com with the browser
+tool when available. Check the store shown in the site header and the cart's Curbside store for the
+requested location. If the cart uses a different store, report the mismatch to the user. Search for
+each needed ingredient, open the matching product page, and check that it can be added for
+Curbside at that store. Read any aisle, bay, or department on the product page. Check existing cart
+quantities before adding and verify the final quantities in the Cart. Use the site’s normal sign-in
+screen if needed and pause for the user to sign in. Stop and report an access denial. If a browser
+is unavailable, return H-E-B search links with the ingredients that need manual follow-up.
 """
 
 mcp = FastMCP(
@@ -262,6 +259,11 @@ mcp.tool()(store_change)  # Changes store on HEB.com when authenticated, or sets
 mcp.tool(annotations={"readOnlyHint": True})(product_search)
 mcp.tool(annotations={"readOnlyHint": True})(product_search_batch)
 mcp.tool(annotations={"readOnlyHint": True})(product_get)
+mcp.tool(annotations={"destructiveHint": True})(shopping_plan)
+mcp.tool(annotations={"readOnlyHint": True})(shopping_history_list)
+mcp.tool(annotations={"readOnlyHint": True})(shopping_history_get)
+mcp.tool(annotations={"readOnlyHint": True})(shopping_history_compare)
+mcp.tool()(shopping_history_save)
 
 # Register curbside checkout tools (mobile/bearer): list pickup slots + reserve one.
 mcp.tool(annotations={"readOnlyHint": True})(get_curbside_slots)

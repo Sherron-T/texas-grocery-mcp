@@ -1,7 +1,9 @@
 """Cart-related MCP tools with human-in-the-loop confirmation."""
 
+import asyncio
 from typing import TYPE_CHECKING, Annotated, Any
 
+import structlog
 from pydantic import Field
 
 from texas_grocery_mcp.auth.session import (
@@ -11,14 +13,38 @@ from texas_grocery_mcp.auth.session import (
     is_authenticated,
 )
 from texas_grocery_mcp.state import StateManager
+from texas_grocery_mcp.tools.params import StoreIdStr
 
 if TYPE_CHECKING:
     from texas_grocery_mcp.clients.graphql import HEBGraphQLClient
+
+logger = structlog.get_logger()
+_batch_cart_lock = asyncio.Lock()
 
 
 def _get_client() -> "HEBGraphQLClient":
     """Get or create GraphQL client."""
     return StateManager.get_graphql_client_sync()
+
+
+def _cart_data(response: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a cart snapshot only when H-E-B supplied an item list."""
+    cart = response.get("cartV2") or response.get("cart")
+    if response.get("error") or not isinstance(cart, dict):
+        return None
+    items = cart.get("items")
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        return None
+    return cart
+
+
+def _cart_store_id(cart: dict[str, Any]) -> str | None:
+    """Return the account cart's store, when supplied by H-E-B."""
+    fulfillment = cart.get("fulfillment") or {}
+    store = fulfillment.get("store") or {}
+    pickup_store = fulfillment.get("pickupStore") or {}
+    store_id = store.get("id") or pickup_store.get("id") or cart.get("storeId")
+    return str(store_id) if store_id is not None else None
 
 
 def _extract_sku_from_cart_item(item: dict[str, Any]) -> str | None:
@@ -39,7 +65,7 @@ def _extract_sku_from_cart_item(item: dict[str, Any]) -> str | None:
         return str(sku_id)
 
     # Fallback: product's SKUs array
-    product = item.get("product", {})
+    product = item.get("product") or {}
     skus = product.get("SKUs", []) or product.get("skus", [])
     if skus and isinstance(skus[0], dict):
         sku_id = skus[0].get("id") or skus[0].get("skuId")
@@ -97,7 +123,7 @@ def _extract_price_from_cart_item(item: dict[str, Any]) -> float:
             return float(amount)
 
     # Fallback: product's price
-    product = item.get("product", {})
+    product = item.get("product") or {}
 
     # product.price
     prod_price = product.get("price")
@@ -426,7 +452,13 @@ async def cart_get() -> dict[str, Any]:
             return result
 
         # Parse cart data from GraphQL response
-        cart_data = result.get("cartV2", {})
+        cart_data = _cart_data(result)
+        if cart_data is None:
+            return {
+                "error": True,
+                "code": "CART_GET_FAILED",
+                "message": "H-E-B did not return the cart contents.",
+            }
         items = cart_data.get("items", [])
 
         # Format items for response
@@ -434,7 +466,7 @@ async def cart_get() -> dict[str, Any]:
         subtotal = 0.0
 
         for item in items:
-            product = item.get("product", {})
+            product = item.get("product") or {}
             quantity = item.get("quantity", 0)
 
             # Use helper for robust price extraction
@@ -463,6 +495,7 @@ async def cart_get() -> dict[str, Any]:
             "items": formatted_items,
             "item_count": len(formatted_items),
             "subtotal": round(subtotal, 2),
+            "store_id": _cart_store_id(cart_data),
             "message": message,
         }
     except Exception as e:
@@ -592,29 +625,23 @@ async def cart_add_many(
             )
         )
     ] = False,
+    ensure_minimum: Annotated[
+        bool,
+        Field(description="Count items already in the cart toward the requested package quantity."),
+    ] = False,
+    store_id: Annotated[
+        StoreIdStr | None,
+        Field(description="Verify the cart uses this H-E-B store before changing quantities."),
+    ] = None,
 ) -> dict[str, Any]:
-    """Add multiple items to cart with a single confirmation.
+    """Set and verify quantities for multiple products in the cart.
 
-    This is more efficient than calling cart_add multiple times and provides
-    a single confirmation gate for the entire batch.
-
-    IMPORTANT: This operation uses STRICT success semantics. If ANY item
-    fails to add, the entire operation is reported as a FAILURE. Items that
-    were successfully added will remain in the cart, but you'll receive
-    a clear list of which items failed.
-
-    Args:
-        items: List of items, each with product_id, sku_id, and quantity
-        confirm: Must be True to actually add items (human-in-the-loop safety)
-
-    Returns:
-        On success: All items added with details
-        On failure: List of failed items with reasons (successful items stay in cart)
+    Use confirm=True to execute an authorized cart change. For ingredient
+    shopping, pass ensure_minimum=True and one desired package total per SKU.
+    If the cart already meets that total, its quantity is preserved. Pass
+    store_id from the product searches to verify the cart is for the same store.
+    Results report verified, failed, and unverified items.
     """
-    import structlog
-
-    logger = structlog.get_logger()
-
     # Validate item count
     if not items:
         return {
@@ -641,28 +668,31 @@ async def cart_add_many(
     # Validate each item and build normalized list
     validated_items = []
     validation_errors = []
+    seen_skus = set()
 
     for idx, item in enumerate(items):
         item_errors = []
 
         # Check required fields
-        product_id = item.get("product_id")
-        sku_id = item.get("sku_id")
+        product_id = str(item.get("product_id") or "").strip()
+        sku_id = str(item.get("sku_id") or "").strip()
         quantity = item.get("quantity")
 
         if not product_id:
             item_errors.append("missing product_id")
-        elif not str(product_id).strip():
-            item_errors.append("product_id is empty")
+        elif product_id.startswith("suggestion-"):
+            item_errors.append("product_id must identify a product")
 
         if not sku_id:
             item_errors.append("missing sku_id")
-        elif not str(sku_id).strip():
-            item_errors.append("sku_id is empty")
+        elif sku_id.startswith("suggestion-"):
+            item_errors.append("sku_id must identify a SKU")
+        elif ensure_minimum and sku_id in seen_skus:
+            item_errors.append("combine repeated SKUs into a single package total")
 
         if quantity is None:
             item_errors.append("missing quantity")
-        elif not isinstance(quantity, int) or quantity < 1:
+        elif type(quantity) is not int or quantity < 1:
             item_errors.append("quantity must be integer >= 1")
         elif quantity > 99:
             item_errors.append("quantity must be <= 99")
@@ -674,9 +704,10 @@ async def cart_add_many(
                 "errors": item_errors,
             })
         else:
+            seen_skus.add(sku_id)
             validated_items.append({
-                "product_id": str(product_id).strip(),
-                "sku_id": str(sku_id).strip(),
+                "product_id": product_id,
+                "sku_id": sku_id,
                 "quantity": quantity,
             })
 
@@ -702,28 +733,58 @@ async def cart_add_many(
             ),
         }
 
-    # Execute mode - add all items
+    async with _batch_cart_lock:
+        return await _apply_cart_batch(validated_items, ensure_minimum, store_id)
+
+
+async def _apply_cart_batch(
+    items: list[dict[str, Any]], ensure_minimum: bool, store_id: str | None
+) -> dict[str, Any]:
     client = _get_client()
 
-    # Get cart state before (for verification)
-    cart_before = await client.get_cart()
-    items_before: dict[str, int] = {}  # sku -> quantity
-    if not cart_before.get("error"):
-        cart_data = cart_before.get("cartV2", {})
-        for cart_item in cart_data.get("items", []):
-            item_sku = _extract_sku_from_cart_item(cart_item)
-            if item_sku:
-                items_before[item_sku] = cart_item.get("quantity", 0)
+    try:
+        before_response = await client.get_cart()
+    except Exception as error:
+        before_response = {"error": True, "message": str(error)}
+    cart_before = _cart_data(before_response)
+    if cart_before is None:
+        return {
+            "success": False,
+            "error": True,
+            "code": before_response.get("code", "CART_READ_FAILED"),
+            "message": before_response.get("message", "H-E-B did not return the cart contents."),
+            "added": [],
+        }
 
-    # Track results
-    added_items = []
-    failed_items = []
+    cart_store_id = _cart_store_id(cart_before)
+    if store_id is not None and cart_store_id != store_id:
+        return {
+            "success": False,
+            "error": True,
+            "code": "CART_STORE_MISMATCH" if cart_store_id else "CART_STORE_UNKNOWN",
+            "message": f"Verify that your H-E-B cart uses store {store_id} before adding items.",
+            "expected_store_id": store_id,
+            "store_id": cart_store_id,
+            "added": [],
+        }
 
-    # Add items one by one (respecting throttling)
-    for item in validated_items:
+    quantities_before = {
+        _extract_sku_from_cart_item(item): item.get("quantity") or 0
+        for item in cart_before["items"]
+    }
+    pending = []
+    skipped_skus = set()
+    failed = []
+
+    for item in items:
         product_id = item["product_id"]
         sku_id = item["sku_id"]
         quantity = item["quantity"]
+
+        if ensure_minimum and quantities_before.get(sku_id, 0) >= quantity:
+            skipped_skus.add(sku_id)
+            pending.append(item)
+            continue
 
         try:
             result = await client.add_to_cart(
@@ -733,111 +794,91 @@ async def cart_add_many(
             )
 
             if result.get("error"):
-                failed_items.append({
-                    "product_id": product_id,
-                    "sku_id": sku_id,
-                    "quantity": quantity,
+                failed.append({
+                    **item,
                     "error": result.get("message", "Add failed"),
                     "code": result.get("code", "ADD_FAILED"),
                 })
-            else:
-                # Tentatively mark as added (will verify later)
-                added_items.append({
-                    "product_id": product_id,
-                    "sku_id": sku_id,
-                    "quantity": quantity,
-                })
-
-        except Exception as e:
+                continue
+        except Exception as error:
             logger.warning(
-                "cart_add_many item failed",
+                "Cart mutation did not return a result",
                 product_id=product_id,
-                error=str(e),
+                error=str(error),
             )
-            failed_items.append({
-                "product_id": product_id,
-                "sku_id": sku_id,
-                "quantity": quantity,
-                "error": str(e),
-                "code": "EXCEPTION",
-            })
+        pending.append(item)
 
-    # Verify items in cart after all adds
-    cart_after = await client.get_cart()
-    if not cart_after.get("error"):
-        cart_data = cart_after.get("cartV2", {})
-        items_after: dict[str, dict[str, Any]] = {}  # sku -> {quantity, name, price}
+    cart_after: dict[str, Any] | None = cart_before
+    if any(item["sku_id"] not in skipped_skus for item in pending):
+        try:
+            cart_after = _cart_data(await client.get_cart())
+        except Exception as error:
+            logger.warning("Cart verification read failed", error=str(error))
+            cart_after = None
+    if cart_after is not None and store_id is not None and _cart_store_id(cart_after) != store_id:
+        cart_after = None
 
-        for cart_item in cart_data.get("items", []):
-            item_sku = _extract_sku_from_cart_item(cart_item)
-            if item_sku:
-                items_after[item_sku] = {
-                    "quantity": cart_item.get("quantity", 0),
-                    "name": _extract_name_from_cart_item(cart_item),
-                    "price": _extract_price_from_cart_item(cart_item),
-                }
-
-        # Verify each "added" item is actually in the cart
-        verified_added = []
-        for item in added_items:
+    added = []
+    already_in_cart = []
+    unverified: list[dict[str, Any]] = []
+    if cart_after is None:
+        unverified = pending
+    else:
+        items_after = {
+            _extract_sku_from_cart_item(item): item for item in cart_after["items"]
+        }
+        for item in pending:
             sku_id = item["sku_id"]
-            if sku_id in items_after:
-                cart_info = items_after[sku_id]
-                verified_added.append({
-                    "product_id": item["product_id"],
-                    "sku_id": sku_id,
-                    "name": cart_info["name"],
-                    "quantity": item["quantity"],
-                    "cart_quantity": cart_info["quantity"],
-                    "price": cart_info["price"],
-                    "line_total": round(cart_info["price"] * cart_info["quantity"], 2),
-                })
-            else:
-                # Item wasn't actually added
-                failed_items.append({
-                    "product_id": item["product_id"],
-                    "sku_id": sku_id,
-                    "quantity": item["quantity"],
-                    "error": "Item not found in cart after add (verification failed)",
+            cart_item = items_after.get(sku_id, {})
+            actual_quantity = cart_item.get("quantity") or 0
+            quantity = item["quantity"]
+            quantity_matches = (
+                actual_quantity >= quantity if ensure_minimum else actual_quantity == quantity
+            )
+            if not quantity_matches:
+                failed.append({
+                    **item,
+                    "cart_quantity": actual_quantity,
+                    "error": "The requested quantity could not be verified in the cart.",
                     "code": "VERIFICATION_FAILED",
                 })
+                continue
+            price = _extract_price_from_cart_item(cart_item)
+            verified = {
+                **item,
+                "name": _extract_name_from_cart_item(cart_item),
+                "cart_quantity": actual_quantity,
+                "quantity_added": max(0, actual_quantity - quantities_before.get(sku_id, 0)),
+                "price": price,
+                "line_total": round(price * actual_quantity, 2),
+            }
+            if sku_id in skipped_skus:
+                already_in_cart.append(verified)
+            else:
+                added.append(verified)
 
-        added_items = verified_added
-
-    # Calculate totals
-    total_cost = sum(item.get("line_total", 0) for item in added_items)
-
-    # Build summary
     summary = {
-        "requested": len(validated_items),
-        "added": len(added_items),
-        "failed": len(failed_items),
-        "total_cost": round(total_cost, 2),
+        "requested": len(items),
+        "added": len(added),
+        "already_in_cart": len(already_in_cart),
+        "failed": len(failed),
+        "unverified": len(unverified),
+        "total_cost": round(sum(item["line_total"] for item in added), 2),
     }
-
-    # Determine success/failure (strict: any failure = operation failure)
-    if failed_items:
-        return {
-            "success": False,
-            "error": True,
-            "code": "PARTIAL_FAILURE",
-            "message": (
-                f"{len(failed_items)} of {len(validated_items)} item(s) could not be added "
-                "to cart."
-            ),
-            "added": added_items,
-            "failed": failed_items,
-            "summary": summary,
-            "note": (
-                "Successfully added items remain in cart. Review failed items and retry if "
-                "needed."
-            ),
-        }
-
-    # All items added successfully
-    return {
-        "success": True,
-        "added": added_items,
+    response = {
+        "success": not (failed or unverified),
+        "store_id": cart_store_id,
+        "added": added,
+        "already_in_cart": already_in_cart,
+        "failed": failed,
+        "unverified": unverified,
         "summary": summary,
-        "message": f"All {len(added_items)} item(s) added to cart successfully.",
+        "message": f"Verified {len(added) + len(already_in_cart)} of {len(items)} cart quantities.",
     }
+    if failed or unverified:
+        response.update({
+            "error": True,
+            "code": "VERIFICATION_UNAVAILABLE" if unverified else "PARTIAL_FAILURE",
+            "note": "Read the current H-E-B cart before retrying any item.",
+        })
+    return response

@@ -12,6 +12,7 @@ from collections.abc import ItemsView, Iterator, KeysView
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlencode
 
 import httpx
 import structlog
@@ -1197,8 +1198,8 @@ class HEBGraphQLClient:
             return "No authentication cookies available"
         if security_challenge:
             return (
-                "Security challenge (WAF/captcha) blocked API requests. "
-                "Use session_refresh (Playwright) to refresh the session."
+                "H-E-B blocked the automated search with a security challenge. "
+                "Use the H-E-B website or My H-E-B app for this search."
             )
         if all(a.result == "empty" for a in attempts if a.method in ("ssr", "typeahead_as_ssr")):
             return "All SSR queries returned empty results - product may not exist"
@@ -1206,87 +1207,13 @@ class HEBGraphQLClient:
             return "All SSR queries failed with errors"
         return "SSR search unsuccessful"
 
-    def _get_session_refresh_instructions(self) -> list[str]:
-        """Get Playwright instructions for refreshing the session.
-
-        When session tokens are stale, use Playwright to refresh
-        the bot detection tokens before retrying API calls.
-
-        Returns:
-            Step-by-step instructions for session refresh
-        """
-        settings = get_settings()
-        return [
-            "Session refresh required. Run these Playwright commands:",
-            "",
-            "1. browser_navigate('https://www.heb.com')",
-            "",
-            "2. browser_wait_for({ time: 3 })  # Wait for bot detection to initialize",
-            "",
-            "3. browser_type('[data-qe-id=\"headerSearchInput\"]', 'test')",
-            "",
-            "4. browser_press_key('Enter')",
-            "",
-            "5. browser_wait_for({ selector: '[data-qe-id=\"productCard\"]', timeout: 10000 })",
-            "",
-            (
-                "6. browser_run_code with: await page.context().storageState({ path: '"
-                f"{settings.auth_state_path}"
-                "' })"
-            ),
-            "",
-            "Then retry your search.",
-        ]
-
     def _get_playwright_search_instructions(self, query: str, store_id: str) -> list[str]:
-        """Get instructions for using Playwright MCP to perform the search.
-
-        When security challenges block httpx requests, Playwright can
-        bypass them because it runs in a real browser.
-
-        Args:
-            query: Original search query
-            store_id: Store ID for context
-
-        Returns:
-            Step-by-step instructions for Playwright-based search
-        """
-        encoded_query = query.replace(" ", "+")
+        """Point clients to the public H-E-B shopping interface."""
+        search_url = f"https://www.heb.com/search?{urlencode({'q': query})}"
         return [
-            "Use Playwright MCP to search (bypasses bot detection):",
-            "",
-            f"1. browser_navigate('https://www.heb.com/search?q={encoded_query}')",
-            "",
-            "2. Wait for results to load:",
-            "   browser_wait_for({ selector: '[data-qe-id=\"productCard\"]', timeout: 10000 })",
-            "",
-            "3. Take a snapshot to see the results:",
-            "   browser_snapshot()",
-            "",
-            "4. Extract product data (optional - run in browser):",
-            "   browser_run_code with:",
-            "   ```javascript",
-            "   const products = [...document.querySelectorAll('[data-qe-id=\"productCard\"]')]",
-            "     .slice(0, 20)",
-            "     .map(card => ({",
-            (
-                "       name: card.querySelector('[data-qe-id=\"productTitle\"]')"
-                "?.textContent?.trim(),"
-            ),
-            (
-                "       price: card.querySelector('[data-qe-id=\"productPrice\"]')"
-                "?.textContent?.trim(),"
-            ),
-            "       sku: card.dataset.productId || card.querySelector('[data-sku]')?.dataset?.sku,",
-            "     }));",
-            "   return JSON.stringify(products, null, 2);",
-            "   ```",
-            "",
-            "5. After browsing, save refreshed session cookies:",
-            (
-                "   browser_run_code with: await page.context().storageState({ path: "
-                "'~/.texas-grocery-mcp/auth.json' })"
-            ),
+            f"Open {search_url} in H-E-B's public shopping website.",
+            f"Select store {store_id} to view its inventory and aisle or department labels.",
+            "Use the normal H-E-B sign-in for account features. Stop if the site denies access.",
         ]
 
     async def search_products(
@@ -1312,11 +1239,13 @@ class HEBGraphQLClient:
 
         attempts: list[ProductSearchAttempt] = []
         security_challenge_detected = False
-        search_url = f"https://www.heb.com/search?q={query.replace(' ', '+')}"
+        search_url = f"https://www.heb.com/search?{urlencode({'q': query})}"
 
         # Durable OAuth bearer path (mobile API, no Incapsula) when tokens are present.
         if self._bearer_available():
-            return await self._search_products_bearer(query, store_id, limit)
+            result = await self._search_products_bearer(query, store_id, limit)
+            result.search_url = search_url
+            return result
 
         # Try authenticated search first
         auth_client = await self._get_authenticated_client()
@@ -1514,7 +1443,7 @@ class HEBGraphQLClient:
                 sku=f"suggestion-{suggestion.lower().replace(' ', '-')}",
                 name=suggestion,
                 price=0.0,  # Price unavailable via typeahead
-                available=True,
+                available=False,
                 brand=None,
                 size=None,
                 price_per_unit=None,
@@ -1834,11 +1763,7 @@ class HEBGraphQLClient:
 
         images = data.get("carouselImageUrls", [])
 
-        # Extract location
-        location = None
-        product_location = data.get("productLocation", {})
-        if product_location:
-            location = product_location.get("location")
+        location = self._product_location(data)
 
         # Extract store ID
         store_id = data.get("storeId")
@@ -2100,9 +2025,7 @@ class HEBGraphQLClient:
         if not image_url and images:
             image_url = images[0].get("url")
 
-        # Extract aisle/location
-        location = item.get("productLocation", {})
-        aisle = location.get("location") if location else None
+        aisle = self._product_location(item)
 
         # Extract coupon flag
         has_coupon = item.get("showCouponFlag", False)
@@ -2350,21 +2273,42 @@ class HEBGraphQLClient:
                 candidates.append((op_name, sha))
         return candidates
 
-    def _map_mobile_product(self, item: dict[str, Any]) -> Product:
-        """Map a mobile (bearer) product to our Product model (mirrors the SDK's
-        mapMobileProduct: pick the curbside/delivery SKU, resolve sale→list price)."""
-        skus = item.get("skus") or []
-        sku = next(
+    @classmethod
+    def _product_location(cls, item: dict[str, Any]) -> str | None:
+        """Return the store location supplied by H-E-B."""
+        for text in (
+            cls._as_dict(item.get("productLocation")).get("location"),
+            cls._as_dict(item.get("aisleBayDetails")).get("description"),
+        ):
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+        return None
+
+    @staticmethod
+    def _mobile_product_sku(item: dict[str, Any]) -> dict[str, Any]:
+        skus = [sku for sku in item.get("skus") or [] if isinstance(sku, dict)]
+        return next(
             (
-                s
-                for s in skus
-                if any(
-                    a in (s.get("productAvailability") or [])
-                    for a in ("CURBSIDE_PICKUP", "DELIVERY")
-                )
+                sku for sku in skus
+                if MOBILE_SHOPPING_CONTEXT in (sku.get("productAvailability") or [])
             ),
             skus[0] if skus else {},
         )
+
+    @classmethod
+    def _mobile_pickup_available(cls, item: dict[str, Any], sku: dict[str, Any]) -> bool:
+        channels = sku.get("productAvailability") or []
+        if not sku.get("id") or (channels and MOBILE_SHOPPING_CONTEXT not in channels):
+            return False
+        checkout = item.get("isAvailableForCheckout")
+        if isinstance(checkout, bool):
+            return checkout
+        return cls._as_dict(item.get("inventory")).get("inventoryState") == "IN_STOCK"
+
+    def _map_mobile_product(self, item: dict[str, Any]) -> Product:
+        """Map a mobile (bearer) product to our Product model (mirrors the SDK's
+        mapMobileProduct: pick the curbside/delivery SKU, resolve sale→list price)."""
+        sku = self._mobile_product_sku(item)
         ctx_prices = sku.get("contextPrices") or []
         price_ctx = (
             next(
@@ -2384,11 +2328,12 @@ class HEBGraphQLClient:
             product_id=str(item["productId"]) if item.get("productId") else None,
             name=item.get("displayName") or "",
             price=float(price_obj.get("amount") or 0.0),
-            available=bool(item.get("isAvailableForCheckout", True)),
+            available=self._mobile_pickup_available(item, sku),
             brand=brand_name,
             size=sku.get("customerFriendlySize"),
             price_per_unit=unit_obj.get("formattedAmount") or None,
             image_url=images[0] if images else None,
+            aisle=self._product_location(item),
             has_coupon=bool(item.get("showCouponFlag", False)),
         )
 
@@ -2420,7 +2365,12 @@ class HEBGraphQLClient:
         data = await self._execute_bearer_query("productSearchPageV2", variables)
         if data.get("error"):
             return ProductSearchResult(
-                products=[], count=0, query=query, store_id=store_id, data_source="bearer"
+                products=[],
+                count=0,
+                query=query,
+                store_id=store_id,
+                data_source="bearer",
+                fallback_reason=data.get("message") or "H-E-B product search failed",
             )
         page = data.get("productSearchPageV2") or {}
         components = (page.get("layout") or {}).get("visualComponents") or []
@@ -2444,6 +2394,7 @@ class HEBGraphQLClient:
             query=query,
             store_id=store_id,
             data_source="bearer",
+            authenticated=True,
         )
 
     async def _product_details_bearer(
@@ -2477,18 +2428,7 @@ class HEBGraphQLClient:
     ) -> ProductDetails:
         """Map a mobile product to our ProductDetails (core fields; rich nutrition
         parsing deferred — left None)."""
-        skus = item.get("skus") or []
-        sku = next(
-            (
-                s
-                for s in skus
-                if any(
-                    a in (s.get("productAvailability") or [])
-                    for a in ("CURBSIDE_PICKUP", "DELIVERY")
-                )
-            ),
-            skus[0] if skus else {},
-        )
+        sku = self._mobile_product_sku(item)
         ctx_prices = sku.get("contextPrices") or []
         cur = next(
             (p for p in ctx_prices if p.get("context") in ("CURBSIDE_PICKUP", "CURBSIDE")),
@@ -2522,16 +2462,18 @@ class HEBGraphQLClient:
             price_online=price_online,
             on_sale=bool(cur.get("isOnSale", False)),
             is_price_cut=bool(cur.get("isPriceCut", False)),
-            available=bool(item.get("isAvailableForCheckout", True)),
+            available=self._mobile_pickup_available(item, sku),
             price_per_unit=unit.get("formattedAmount") or None,
             size=sku.get("customerFriendlySize"),
             ingredients=item.get("ingredientStatement") or None,
             image_url=images[0] if images else None,
             images=images,
             category_path=[cat_name] if cat_name else [],
+            location=self._product_location(item),
             store_id=store_id or None,
             availability_channels=sku.get("productAvailability") or [],
             is_snap_eligible=bool(item.get("isEbtSnapProduct", False)),
+            product_url=item.get("productPageURL"),
         )
 
     async def get_curbside_slots(

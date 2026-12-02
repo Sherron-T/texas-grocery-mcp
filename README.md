@@ -18,9 +18,11 @@
 | Feature | Description |
 |---------|-------------|
 | 🏪 **Store Search** | Find HEB stores by address or zip code |
-| 🔍 **Product Search** | Search products with pricing and availability |
-| 🛒 **Cart Management** | Add/remove items with human-in-the-loop confirmation |
+| 🔍 **Product Search** | Rank recipe matches by ingredient, package size, price, and store availability |
+| 🛒 **Cart Management** | Add recipe ingredients in batches and verify quantities in the cart |
 | 📋 **Product Details** | Ingredients, nutrition facts, allergens, warnings |
+| 🧾 **Recipe Shopping Plans** | Pickup quantities, aisle groups, optional substitutes, and matched coupons |
+| 🕘 **Shopping History** | Save completed lists, reuse a week, and compare ingredient, quantity, and product changes |
 | 🎟️ **Digital Coupons** | List, search, and clip coupons to save money |
 | 🔄 **Auto Session Refresh** | Handles bot detection automatically (~15 seconds) |
 
@@ -47,11 +49,7 @@ This enables **fast auto-refresh** (~15 seconds) using an embedded browser.
 
 ### Prerequisites
 
-For cart operations and session management, you'll also need **Playwright MCP**:
-
-```bash
-npm install -g @anthropic-ai/mcp-playwright
-```
+Claude Desktop can use the Playwright MCP connector to shop on the official H‑E‑B website when the grocery connector can't reach the cart. The example below launches Playwright MCP via `npx`.
 
 ---
 
@@ -59,20 +57,23 @@ npm install -g @anthropic-ai/mcp-playwright
 
 ### Claude Desktop
 
-Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
+Merge these entries into `mcpServers` in `~/Library/Application Support/Claude/claude_desktop_config.json`. Replace the paths with the full paths to `npx`, `uv`, and this checkout. Restart Claude Desktop after changing its config.
 
 ```json
 {
   "mcpServers": {
     "playwright": {
-      "command": "npx",
-      "args": ["@anthropic-ai/mcp-playwright"]
+      "command": "/opt/homebrew/bin/npx",
+      "args": ["-y", "@playwright/mcp@latest"]
     },
     "heb": {
-      "command": "uvx",
-      "args": ["texas-grocery-mcp"],
+      "command": "/opt/homebrew/bin/uv",
+      "args": ["run", "--directory", "/absolute/path/to/texas-grocery-mcp", "--extra", "browser", "texas-grocery-mcp"],
       "env": {
-        "HEB_DEFAULT_STORE": "590"
+        "HEB_DEFAULT_STORE": "808",
+        "AUTO_REFRESH_ENABLED": "false",
+        "HASH_SELF_HEAL_ENABLED": "false",
+        "REESE84_KEEPWARM_INTERVAL_S": "0"
       }
     }
   }
@@ -90,6 +91,20 @@ Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
 ---
 
 ## 🎯 Usage Examples
+
+### Shopping from a cookbook in Claude
+
+Attach the cookbook in Claude Desktop, enable the `heb` and `playwright` connectors, and send a request like this.
+
+> Use the attached cookbook to shop for the lemon chicken and chickpea salad for four people. Skip salt, pepper, and olive oil. Combine quantities across both recipes and add the available ingredients to my H‑E‑B Melissa cart. Proceed with the cart adds. Show what was added, anything you couldn't add, and the store aisle or section when available. Leave checkout to me.
+
+Claude reads the cookbook and sends ingredient search terms to H‑E‑B. Give it recipe names or page numbers, the serving count, and any pantry staples it can skip. If Claude opens a separate Playwright browser, sign in at H‑E‑B in that window when prompted and tell Claude to continue. If Claude Desktop prompts for tool approval, use its approval control for the tools you want Claude to run automatically.
+
+Claude uses `shopping_plan` to show up to three product candidates per ingredient. Strong matches include an explicit recommendation. Ambiguous matches stay choices for you. For allergy and dietary filtering, provide the restriction list with each applicable ingredient or as plan-wide preferences. Missing ingredient or dietary evidence leaves the product for review. H‑E‑B locations appear in the in-store aisle view only when supplied for the selected store.
+
+Alternatives remain off unless you enable `allow_substitutions`. Coupon matching is on by default, and clipping happens only when requested through `clip_matched_coupons`. After finishing a pickup or store trip, save the completed list with `shopping_history_save`. Find saved lists with `shopping_history_list`, retrieve one to repeat it with `shopping_history_get`, or compare ingredients, quantities, and selected products with `shopping_history_compare`.
+
+Open your [H‑E‑B cart](https://www.heb.com/cart) to review it and select Curbside when you're ready. For in-store shopping, use the aisle or section in Claude's summary or open the product page with Melissa selected. The [Melissa store page](https://www.heb.com/heb-store/us/tx/melissa/h-e-b-melissa-808) also links to the store layout.
 
 ### 🏪 Finding a Store
 
@@ -189,6 +204,11 @@ Agent uses: session_save_credentials(email="you@email.com", password="...")
 | `product_search` | Search products with pricing |
 | `product_search_batch` | Search multiple products (up to 20) |
 | `product_get` | Get detailed product info |
+| `shopping_plan` | Rank product matches, show pickup and aisle views, and match coupons |
+| `shopping_history_list` | List completed recipe shopping lists |
+| `shopping_history_get` | Retrieve a saved list to reuse |
+| `shopping_history_compare` | Compare ingredients across saved weeks |
+| `shopping_history_save` | Save a completed trip for later |
 
 ### 🛒 Cart Tools
 | Tool | Description |

@@ -230,7 +230,7 @@ def test_determine_fallback_reason_security_challenge():
     )
 
     assert "security" in reason.lower()
-    assert "playwright" in reason.lower()
+    assert "h-e-b website" in reason.lower()
 
 
 def test_determine_fallback_reason_empty_results():
@@ -264,9 +264,9 @@ def test_get_playwright_search_instructions_format():
 
     assert isinstance(instructions, list)
     assert len(instructions) > 0
-    assert any("browser_navigate" in i for i in instructions)
-    assert any("eggs" in i for i in instructions)
-    assert any("storageState" in i for i in instructions)
+    assert any("https://www.heb.com/search?q=eggs" in i for i in instructions)
+    assert any("store 737" in i for i in instructions)
+    assert any("denies access" in i for i in instructions)
 
 
 def test_get_playwright_search_instructions_encodes_query():
@@ -275,9 +275,9 @@ def test_get_playwright_search_instructions_encodes_query():
 
     client = HEBGraphQLClient()
 
-    instructions = client._get_playwright_search_instructions("chicken breast", "737")
+    instructions = client._get_playwright_search_instructions("chicken & rice", "737")
 
-    assert any("chicken+breast" in i for i in instructions)
+    assert any("chicken+%26+rice" in i for i in instructions)
 
 
 @pytest.mark.asyncio

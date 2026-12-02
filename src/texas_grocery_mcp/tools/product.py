@@ -1,11 +1,13 @@
 """Product-related MCP tools."""
 
 from typing import TYPE_CHECKING, Annotated, Any, Literal
+from urllib.parse import urlencode
 
 import structlog
 from pydantic import Field
 
 from texas_grocery_mcp.auth.session import ensure_session
+from texas_grocery_mcp.models.product import Product, ProductSearchResult
 from texas_grocery_mcp.state import StateManager
 from texas_grocery_mcp.tools.params import StoreIdStr
 
@@ -23,6 +25,23 @@ def _get_client() -> "HEBGraphQLClient":
 def get_default_store_id() -> str | None:
     """Get default store ID."""
     return StateManager.get_default_store_id()
+
+
+def _has_cart_ids(product: Product) -> bool:
+    """Return whether search supplied both product identifiers."""
+    return all(
+        value and value.strip() and not value.startswith("suggestion-")
+        for value in (product.product_id, product.sku)
+    )
+
+
+def _cart_eligible(product: Product, search: ProductSearchResult) -> bool:
+    return (
+        search.data_source != "typeahead_suggestions"
+        and not search.security_challenge_detected
+        and product.available
+        and _has_cart_ids(product)
+    )
 
 
 @ensure_session
@@ -99,14 +118,14 @@ async def product_search(
             "name": p.name,
             "price": p.price,
             "available": p.available,
+            "cart_eligible": _cart_eligible(p, search_result),
             "has_coupon": p.has_coupon,  # Coupon availability flag
         }
 
-        # Warn if product_id is missing (typeahead fallback)
-        if not p.product_id or p.product_id.startswith("suggestion-"):
+        if not _has_cart_ids(p):
             product_data["_warning"] = (
-                "No product_id available - cannot add to cart. "
-                "Try a more specific search or refresh session."
+                "Both product ID and SKU are required for cart operations. "
+                "Try a more specific search."
             )
 
         if field_set in ("standard", "all"):
@@ -156,8 +175,8 @@ async def product_search(
     if search_result.security_challenge_detected:
         result["security_challenge_detected"] = True
         result["note"] = (
-            "Security challenge (WAF/captcha) blocked API requests. "
-            "Use session_refresh tool or Playwright MCP to refresh your session."
+            "H-E-B blocked this search request. Open the H-E-B search link in a normal "
+            "browser and stop if the page shows an access denial."
         )
 
     # Add fallback reason if present
@@ -188,11 +207,7 @@ async def product_search(
         }
 
     # Add cart usage instructions when products with valid IDs are found
-    valid_products = [
-        p for p in result_products
-        if p.get("product_id") and not str(p.get("product_id", "")).startswith("suggestion-")
-    ]
-    if valid_products:
+    if any(product["cart_eligible"] for product in result_products):
         result["cart_usage"] = {
             "instructions": "To add products to cart, use both IDs:",
             "example": "cart_add(product_id=<product_id>, sku_id=<sku>, quantity=1, confirm=True)",
@@ -222,7 +237,9 @@ async def product_search_batch(
     More efficient than calling product_search multiple times.
     Handles throttling internally to prevent rate limiting.
 
-    Returns results for each query, with availability at the specified store.
+    Returns results for each query, with availability and aisle or section when
+    H-E-B supplies it for the selected store. Select only products marked
+    cart_eligible for cart additions. Typeahead suggestions lack inventory data.
     """
     # Validate queries
     if not queries:
@@ -283,21 +300,30 @@ async def product_search_batch(
                     "name": p.name,
                     "price": p.price,
                     "available": p.available,
+                    "cart_eligible": _cart_eligible(p, search_result),
                     "brand": p.brand,
                     "size": p.size,
+                    "aisle": p.aisle,
+                    "section": p.section,
                 }
-                # Warn if IDs are missing (typeahead fallback)
-                if not p.product_id or p.product_id.startswith("suggestion-"):
-                    product_dict["_warning"] = "Cannot add to cart - missing product_id"
+                if not _has_cart_ids(p):
+                    product_dict["_warning"] = "Both product ID and SKU are required for the cart."
                 product_list.append(product_dict)
 
-            results.append({
+            query_result = {
                 "query": query,
                 "success": True,
                 "products": product_list,
                 "count": len(product_list),
                 "data_source": search_result.data_source,
-            })
+            }
+            if search_result.search_url:
+                query_result["search_url"] = search_result.search_url
+            if search_result.fallback_reason:
+                query_result["fallback_reason"] = search_result.fallback_reason
+            if search_result.security_challenge_detected:
+                query_result["security_challenge_detected"] = True
+            results.append(query_result)
             successful += 1
 
         except Exception as e:
@@ -311,6 +337,7 @@ async def product_search_batch(
                 "success": False,
                 "error": str(e),
                 "products": [],
+                "search_url": f"https://www.heb.com/search?{urlencode({'q': query})}",
             })
             failed += 1
 
